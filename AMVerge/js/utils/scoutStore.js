@@ -1,13 +1,36 @@
 (function () {
   var STORAGE_KEY = 'amverge_scout_v1';
 
+  var VALID_SUBJECT_TAGS = {
+    right: true,
+    'down-right': true,
+    down: true,
+    'down-left': true,
+    left: true,
+    'up-left': true,
+    up: true,
+    'up-right': true,
+    still: true,
+    unclear: true
+  };
+
+  var VALID_INDEX_DETECTIONS = {
+    keyframe_detection: true,
+    transnetv2_gpu: true,
+    single_scene: true
+  };
+
   var DEFAULT_STATE = {
     settings: {
       topK: 24,
       skipEpisodeEdges: false,
       hideSimilarScenes: true,
       hybridTextWeight: 0.5,
-      gridCols: 0
+      gridCols: 0,
+      similarThreshold: 0.90,
+      lastIndexDetection: 'keyframe_detection',
+      startSubjects: [],
+      includeUnclear: false
     },
     openedDatabase: null,
     selectedDatabases: [],
@@ -85,6 +108,33 @@
     try { return JSON.parse(JSON.stringify(obj)); } catch (e) { return obj; }
   }
 
+  function _clampSimilarThreshold(val) {
+    if (val === null || val === undefined || val === '' || typeof val === 'boolean') return 0.90;
+    var n = Number(val);
+    if (!isFinite(n)) return 0.90;
+    if (n < 0.50) return 0.50;
+    if (n > 0.99) return 0.99;
+    return n;
+  }
+
+  function _sanitizeIndexDetection(val) {
+    return (typeof val === 'string' && VALID_INDEX_DETECTIONS[val]) ? val : 'keyframe_detection';
+  }
+
+  function _sanitizeStartSubjects(arr) {
+    if (!Array.isArray(arr)) return [];
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var tag = arr[i];
+      if (typeof tag === 'string' && VALID_SUBJECT_TAGS[tag] && !seen[tag]) {
+        seen[tag] = true;
+        out.push(tag);
+      }
+    }
+    return out;
+  }
+
   function _load() {
     var base = _clone(DEFAULT_STATE);
     try {
@@ -98,6 +148,10 @@
             base.settings.hideSimilarScenes = parsed.settings.hideSimilarScenes !== false;
             base.settings.hybridTextWeight = typeof parsed.settings.hybridTextWeight === 'number' ? parsed.settings.hybridTextWeight : 0.5;
             base.settings.gridCols = typeof parsed.settings.gridCols === 'number' ? parsed.settings.gridCols : 0;
+            base.settings.similarThreshold = _clampSimilarThreshold(parsed.settings.similarThreshold);
+            base.settings.lastIndexDetection = _sanitizeIndexDetection(parsed.settings.lastIndexDetection);
+            base.settings.startSubjects = _sanitizeStartSubjects(parsed.settings.startSubjects);
+            base.settings.includeUnclear = !!parsed.settings.includeUnclear;
           }
           if (parsed.openedDatabase) base.openedDatabase = parsed.openedDatabase;
           if (Array.isArray(parsed.selectedDatabases)) base.selectedDatabases = _dedupPaths(parsed.selectedDatabases);
@@ -156,10 +210,27 @@
       return _state;
     },
 
+    getSettings: function () {
+      return this.get().settings;
+    },
+
     updateSettings: function (patch) {
       var s = this.get();
-      for (var k in patch) {
-        if (patch.hasOwnProperty(k)) s.settings[k] = patch[k];
+      if (patch && typeof patch === 'object') {
+        for (var k in patch) {
+          if (!patch.hasOwnProperty(k)) continue;
+          if (k === 'similarThreshold') {
+            s.settings.similarThreshold = _clampSimilarThreshold(patch[k]);
+          } else if (k === 'lastIndexDetection') {
+            s.settings.lastIndexDetection = _sanitizeIndexDetection(patch[k]);
+          } else if (k === 'startSubjects') {
+            s.settings.startSubjects = _sanitizeStartSubjects(patch[k]);
+          } else if (k === 'includeUnclear') {
+            s.settings.includeUnclear = !!patch[k];
+          } else {
+            s.settings[k] = patch[k];
+          }
+        }
       }
       _save();
       return s.settings;
@@ -208,6 +279,26 @@
 
     isVideoHidden: function (videoPath) {
       return _findPathIndex(this.get().hiddenVideos, videoPath) !== -1;
+    },
+
+    setVideosHidden: function (videoPaths, hidden) {
+      var s = this.get();
+      if (!Array.isArray(videoPaths) || !videoPaths.length) return s.hiddenVideos;
+      var shouldHide = !!hidden;
+      for (var i = 0; i < videoPaths.length; i++) {
+        var vp = videoPaths[i];
+        if (!_normPath(vp)) continue;
+        if (shouldHide) {
+          if (_findPathIndex(s.hiddenVideos, vp) === -1) s.hiddenVideos.push(vp);
+        } else {
+          var idx;
+          while ((idx = _findPathIndex(s.hiddenVideos, vp)) !== -1) {
+            s.hiddenVideos.splice(idx, 1);
+          }
+        }
+      }
+      _save();
+      return s.hiddenVideos;
     },
 
     setDisplayName: function (dbPath, name) {
@@ -261,6 +352,18 @@
       var extIdx = _findPathIndex(s.externalPaths, dbPath);
       if (extIdx !== -1) s.externalPaths.splice(extIdx, 1);
       _save();
+    },
+
+    restorePath: function (dbPath) {
+      var s = this.get();
+      var changed = false;
+      var idx;
+      while ((idx = _findPathIndex(s.unloadedPaths, dbPath)) !== -1) {
+        s.unloadedPaths.splice(idx, 1);
+        changed = true;
+      }
+      if (changed) _save();
+      return changed;
     },
 
     setHeroDismissed: function (val) {

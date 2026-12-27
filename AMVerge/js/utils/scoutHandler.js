@@ -5,6 +5,104 @@
   var _daemonSkipCount = 0;
   var _tmpSeq = 0;
 
+  function _makeIdleDaemonState() {
+    return {
+      running: false,
+      loaded: false,
+      standby: false,
+      loading: false,
+      device: 'auto',
+      backend: null,
+      deviceName: null,
+      decodeBackends: []
+    };
+  }
+
+  var _daemonState = _makeIdleDaemonState();
+  var _daemonListeners = [];
+
+  function _cloneDaemonState(st) {
+    var s = st || _daemonState;
+    return {
+      running: !!s.running,
+      loaded: !!s.loaded,
+      standby: !!s.standby,
+      loading: !!s.loading,
+      device: s.device || 'auto',
+      backend: s.backend || null,
+      deviceName: s.deviceName || null,
+      decodeBackends: Array.isArray(s.decodeBackends) ? s.decodeBackends.slice() : []
+    };
+  }
+
+  function _sameStringList(a, b) {
+    var la = Array.isArray(a) ? a : [];
+    var lb = Array.isArray(b) ? b : [];
+    if (la.length !== lb.length) return false;
+    for (var i = 0; i < la.length; i++) {
+      if (la[i] !== lb[i]) return false;
+    }
+    return true;
+  }
+
+  function _sameDaemonState(a, b) {
+    return a.running === b.running &&
+      a.loaded === b.loaded &&
+      a.standby === b.standby &&
+      a.loading === b.loading &&
+      a.device === b.device &&
+      a.backend === b.backend &&
+      a.deviceName === b.deviceName &&
+      _sameStringList(a.decodeBackends, b.decodeBackends);
+  }
+
+  function _emitDaemonState(patch) {
+    var prev = _cloneDaemonState(_daemonState);
+    if (patch && typeof patch === 'object') {
+      if (patch.hasOwnProperty('running')) _daemonState.running = !!patch.running;
+      if (patch.hasOwnProperty('loaded')) _daemonState.loaded = !!patch.loaded;
+      if (patch.hasOwnProperty('standby')) _daemonState.standby = !!patch.standby;
+      if (patch.hasOwnProperty('loading')) _daemonState.loading = !!patch.loading;
+      if (patch.hasOwnProperty('device')) _daemonState.device = patch.device || 'auto';
+      if (patch.hasOwnProperty('backend')) _daemonState.backend = patch.backend != null ? patch.backend : null;
+      if (patch.hasOwnProperty('deviceName')) _daemonState.deviceName = patch.deviceName != null ? patch.deviceName : null;
+      if (patch.hasOwnProperty('decodeBackends')) {
+        _daemonState.decodeBackends = Array.isArray(patch.decodeBackends) ? patch.decodeBackends.slice() : [];
+      }
+    }
+    if (_sameDaemonState(prev, _daemonState)) return;
+    var snap = _cloneDaemonState(_daemonState);
+    var list = _daemonListeners.slice();
+    for (var i = 0; i < list.length; i++) {
+      try {
+        list[i](_cloneDaemonState(snap));
+      } catch (e) {
+        _log('warn', 'Daemon state listener error: ' + (e && e.message ? e.message : e));
+      }
+    }
+  }
+
+  function _isDaemonRunning() {
+    return !!(_daemon && _daemon.proc && !_daemon.exited && !_daemon.proc._scoutExited);
+  }
+
+  function _isBusy() {
+    return !!(_activeOp || _activeProc);
+  }
+
+  function _scheduleStatusRefresh(state) {
+    if (!state || state.statusFetched || state.statusTimer) return;
+    state.statusTimer = setTimeout(function () {
+      state.statusTimer = null;
+      if (_daemon !== state || state.exited || state.statusFetched) return;
+      state.statusFetched = true;
+      if (window.ScoutHandler && typeof window.ScoutHandler.daemonStatus === 'function') {
+        window.ScoutHandler.daemonStatus();
+      }
+    }, 0);
+    if (state.statusTimer && state.statusTimer.unref) state.statusTimer.unref();
+  }
+
   var _thumbCache = {};
   var _thumbCacheKeys = [];
   var _THUMB_CACHE_MAX = 300;
@@ -623,24 +721,16 @@
     if (!_daemon) return;
     var d = _daemon;
     _daemon = null;
+    if (d.statusTimer) {
+      clearTimeout(d.statusTimer);
+      d.statusTimer = null;
+    }
     var code = errCode || 'TRANSPORT';
     var baseReason = reason || 'Daemon stopped';
     var tail = (d.errTail || '').trim();
     var msg = (code === 'TRANSPORT' && tail)
       ? (baseReason + ' | ' + tail.slice(-300))
       : baseReason;
-
-    var keys = Object.keys(d.pending);
-    for (var i = 0; i < keys.length; i++) {
-      var p = d.pending[keys[i]];
-      if (p) {
-        _clearPendingTimer(p);
-        if (typeof p.cb === 'function') {
-          p.cb(_makeError(msg, code));
-        }
-      }
-    }
-    d.pending = {};
 
     try {
       if (d.proc && d.proc.stdin && !d.proc.stdin.destroyed) {
@@ -667,6 +757,20 @@
       }, 2000);
       if (d.killTimer && d.killTimer.unref) d.killTimer.unref();
     }
+
+    _emitDaemonState(_makeIdleDaemonState());
+
+    var keys = Object.keys(d.pending);
+    for (var i = 0; i < keys.length; i++) {
+      var p = d.pending[keys[i]];
+      if (p) {
+        _clearPendingTimer(p);
+        if (typeof p.cb === 'function') {
+          p.cb(_makeError(msg, code));
+        }
+      }
+    }
+    d.pending = {};
   }
 
   function _ensureDaemon(device) {
@@ -714,7 +818,9 @@
       pending: {},
       errTail: '',
       exited: false,
-      killTimer: null
+      killTimer: null,
+      statusFetched: false,
+      statusTimer: null
     };
 
     function markExited() {
@@ -722,6 +828,10 @@
       if (state.killTimer) {
         clearTimeout(state.killTimer);
         state.killTimer = null;
+      }
+      if (state.statusTimer) {
+        clearTimeout(state.statusTimer);
+        state.statusTimer = null;
       }
     }
 
@@ -741,6 +851,19 @@
         if (!req) return;
         if (msg.status === 'progress') {
           if (typeof req.resetTimer === 'function') req.resetTimer();
+          if (_daemon === state) {
+            if (msg.stage === 'loading_model') {
+              _emitDaemonState({ running: true, loading: true, device: state.device });
+            } else if (req.isModelAction && _daemonState.loading) {
+              _emitDaemonState({
+                running: true,
+                loaded: true,
+                standby: false,
+                loading: false,
+                device: state.device
+              });
+            }
+          }
           if (req.onProgress) {
             req.onProgress({
               stage: msg.stage || 'embedding',
@@ -752,10 +875,25 @@
         } else if (msg.status === 'ok') {
           delete state.pending[msg.id];
           _clearPendingTimer(req);
+          if (_daemon === state && req.isModelAction) {
+            _emitDaemonState({
+              running: true,
+              loaded: true,
+              standby: false,
+              loading: false,
+              device: state.device
+            });
+            if (!state.statusFetched) {
+              _scheduleStatusRefresh(state);
+            }
+          }
           req.cb(null, msg);
         } else if (msg.status === 'error') {
           delete state.pending[msg.id];
           _clearPendingTimer(req);
+          if (_daemon === state && _daemonState.loading) {
+            _emitDaemonState({ loading: false });
+          }
           var extra = { info: msg };
           if (msg.schemaStatus) extra.schemaStatus = msg.schemaStatus;
           req.cb(_makeError(msg.error || 'Scene Scout daemon error', 'CLI_ERROR', extra));
@@ -820,6 +958,9 @@
 
     proc.on('exit', function () {
       markExited();
+      if (_daemon === state) {
+        _emitDaemonState(_makeIdleDaemonState());
+      }
     });
 
     proc.on('close', function () {
@@ -832,13 +973,25 @@
     });
 
     _daemon = state;
+    _emitDaemonState({
+      running: true,
+      loaded: false,
+      standby: false,
+      loading: false,
+      device: dev,
+      backend: null,
+      deviceName: null,
+      decodeBackends: []
+    });
     return state;
   }
 
   function _daemonRequest(payload, opts, cb) {
     opts = opts || {};
     var done = typeof cb === 'function' ? cb : function () {};
-    var d = _ensureDaemon(opts.device);
+    var d = opts.noSpawn
+      ? (_isDaemonRunning() ? _daemon : null)
+      : _ensureDaemon(opts.device);
     if (!d || !d.proc || !d.proc.stdin || d.proc.stdin.destroyed) {
       return done(_makeError('DAEMON_UNAVAILABLE', 'TRANSPORT'));
     }
@@ -846,12 +999,14 @@
     var id = d.nextId++;
     payload.id = id;
     var timeoutMs = opts.timeoutMs != null ? opts.timeoutMs : DEFAULT_SEARCH_TIMEOUT_MS;
+    var isModelAction = payload.action === 'search' || payload.action === 'add';
 
     var req = {
       cb: done,
       onProgress: opts.onProgress || null,
       video: opts.video || '',
       isIndexing: !!opts.isIndexing,
+      isModelAction: isModelAction,
       timer: null,
       resetTimer: null
     };
@@ -863,6 +1018,9 @@
           req.timer = null;
           if (d.pending[id] === req) {
             delete d.pending[id];
+            if (_daemon === d && _daemonState.loading) {
+              _emitDaemonState({ loading: false });
+            }
             done(_makeError('Scene Scout daemon request timed out', 'TIMEOUT'));
           }
         }, timeoutMs);
@@ -999,7 +1157,10 @@
   }
 
   function _cleanupAll() {
-    if (_activeOp) _activeOp.canceled = true;
+    if (_activeOp) {
+      _activeOp.canceled = true;
+      _activeOp = null;
+    }
     _teardownDaemon('Panel closing', true, 'UNLOADED', true);
     if (_activeProc) {
       _activeProc._scoutCanceled = true;
@@ -1022,6 +1183,104 @@
 
   window.ScoutHandler = {
     getRoot: _getRoot,
+
+    getDaemonState: function () {
+      return _cloneDaemonState(_daemonState);
+    },
+
+    isDaemonRunning: _isDaemonRunning,
+
+    isBusy: _isBusy,
+
+    onDaemonStateChange: function (listener) {
+      if (typeof listener !== 'function') {
+        return function () {};
+      }
+      if (_daemonListeners.indexOf(listener) === -1) {
+        _daemonListeners.push(listener);
+      }
+      return function () {
+        var idx = _daemonListeners.indexOf(listener);
+        if (idx !== -1) _daemonListeners.splice(idx, 1);
+      };
+    },
+
+    daemonStatus: function (cb) {
+      var done = typeof cb === 'function' ? cb : function () {};
+      if (!_isDaemonRunning()) {
+        var idle = _makeIdleDaemonState();
+        _emitDaemonState(idle);
+        return done(null, idle);
+      }
+      var targetDaemon = _daemon;
+      _daemonRequest({ action: 'status' }, { noSpawn: true, timeoutMs: 5000 }, function (err, res) {
+        if (err) {
+          if (!_isDaemonRunning()) {
+            var idleNow = _makeIdleDaemonState();
+            _emitDaemonState(idleNow);
+            return done(null, idleNow);
+          }
+          return done(err);
+        }
+        if (targetDaemon && _daemon === targetDaemon) {
+          targetDaemon.statusFetched = true;
+          if (targetDaemon.statusTimer) {
+            clearTimeout(targetDaemon.statusTimer);
+            targetDaemon.statusTimer = null;
+          }
+        }
+        var loaded = !!(res && res.loaded);
+        var nextState = {
+          running: true,
+          loaded: loaded,
+          standby: !!(res && res.standby),
+          loading: _daemonState.loading && !loaded,
+          device: (res && res.device) || (targetDaemon && targetDaemon.device) || 'auto',
+          backend: (res && res.backend != null) ? res.backend : null,
+          deviceName: (res && res.device_name != null)
+            ? res.device_name
+            : ((res && res.deviceName != null) ? res.deviceName : null),
+          decodeBackends: (res && Array.isArray(res.decode_backends))
+            ? res.decode_backends.slice()
+            : ((res && Array.isArray(res.decodeBackends)) ? res.decodeBackends.slice() : [])
+        };
+        if (_daemon === targetDaemon && _isDaemonRunning()) {
+          _emitDaemonState(nextState);
+          return done(null, _cloneDaemonState(_daemonState));
+        }
+        done(null, _cloneDaemonState(nextState));
+      });
+    },
+
+    standbyModel: function (cb) {
+      var done = typeof cb === 'function' ? cb : function () {};
+      if (!_isDaemonRunning()) {
+        return done(null, { state: 'unloaded' });
+      }
+      var targetDaemon = _daemon;
+      _daemonRequest({ action: 'standby' }, { noSpawn: true, timeoutMs: 10000 }, function (err, res) {
+        if (err) return done(err);
+        if (_daemon === targetDaemon && res && res.state === 'standby') {
+          _emitDaemonState({ standby: true, loading: false });
+        }
+        done(null, res || { state: 'standby' });
+      });
+    },
+
+    activateModel: function (cb) {
+      var done = typeof cb === 'function' ? cb : function () {};
+      if (!_isDaemonRunning()) {
+        return done(null, { state: 'unloaded' });
+      }
+      var targetDaemon = _daemon;
+      _daemonRequest({ action: 'activate' }, { noSpawn: true, timeoutMs: 15000 }, function (err, res) {
+        if (err) return done(err);
+        if (_daemon === targetDaemon && res && res.state === 'active') {
+          _emitDaemonState({ standby: false, loaded: true, loading: false });
+        }
+        done(null, res || { state: 'active' });
+      });
+    },
 
     isCanceledError: function (err) {
       return !!(err && err.code === 'CANCELED');
@@ -1209,6 +1468,45 @@
         trackActive: opts.trackActive === true,
         timeoutMs: opts.timeoutMs != null ? opts.timeoutMs : DEFAULT_INDEX_TIMEOUT_MS
       }, cb);
+    },
+
+    backfillMotion: function (dbPath, opts, cb) {
+      if (typeof opts === 'function') {
+        cb = opts;
+        opts = {};
+      }
+      opts = opts || {};
+      var args = ['scout', 'motion', '--db', dbPath];
+      _runCliJsonl(_withRoot(args), {
+        onProgress: opts.onProgress,
+        trackActive: opts.trackActive === true,
+        timeoutMs: opts.timeoutMs != null ? opts.timeoutMs : DEFAULT_INDEX_TIMEOUT_MS
+      }, cb);
+    },
+
+    clipMotion: function (clipPath, opts, cb) {
+      if (typeof opts === 'function') {
+        cb = opts;
+        opts = {};
+      }
+      opts = opts || {};
+      var done = typeof cb === 'function' ? cb : function () {};
+      if (!clipPath) {
+        return done(null, null);
+      }
+      var args = ['scout', 'clip-motion'];
+      if (opts.startMs !== '' && opts.startMs != null && isFinite(Number(opts.startMs))) {
+        args.push('--start-ms', String(Math.round(Number(opts.startMs))));
+      }
+      if (opts.endMs !== '' && opts.endMs != null && isFinite(Number(opts.endMs))) {
+        args.push('--end-ms', String(Math.round(Number(opts.endMs))));
+      }
+      args.push('--json', '--', clipPath);
+      var timeoutMs = opts.timeoutMs != null ? opts.timeoutMs : 15000;
+      _runCliJson(args, { timeoutMs: timeoutMs }, function (err, res) {
+        if (err) return done(err);
+        done(null, (res && res.motion) ? res.motion : null);
+      });
     },
 
     search: function (params, cb) {
@@ -1414,14 +1712,39 @@
       }
     },
 
-    unloadModel: function (cb) {
-      _teardownDaemon('Unloaded by user', false, 'UNLOADED', false);
-      if (typeof cb === 'function') cb(null);
+    unloadModel: function (opts, cb) {
+      if (typeof opts === 'function') {
+        cb = opts;
+        opts = {};
+      }
+      opts = opts || {};
+      var done = typeof cb === 'function' ? cb : function () {};
+      if (!opts.force && _isBusy()) {
+        return done(_makeError('Model is busy with an active indexing job.', 'BUSY'));
+      }
+      if (opts.force) {
+        if (_activeOp) {
+          _activeOp.canceled = true;
+          _activeOp = null;
+        }
+        if (_activeProc) {
+          _activeProc._scoutCanceled = true;
+          _killProcTree(_activeProc, false);
+          _activeProc = null;
+        }
+      }
+      if (_daemon) {
+        _teardownDaemon('Unloaded by user', false, 'UNLOADED', false);
+      } else {
+        _emitDaemonState(_makeIdleDaemonState());
+      }
+      done(null, { state: 'unloaded' });
     },
 
     abort: function () {
       if (_activeOp) {
         _activeOp.canceled = true;
+        _activeOp = null;
       }
       if (_activeProc) {
         _activeProc._scoutCanceled = true;

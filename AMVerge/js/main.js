@@ -951,6 +951,10 @@
     },
 
     saveSettings: function () {
+      var prevScoutAutoUpgrade = !!this.settings.scoutAutoUpgradeDatabases;
+      var prevScoutDevice = this.settings.scoutComputeDevice || 'auto';
+      var prevScoutQuality = this.settings.scoutIndexingQuality || 'balanced';
+
       this.settings.pythonPath = document.getElementById('settingsPythonPath').value;
       this.settings.outputDir = document.getElementById('settingsOutputDir').value;
       this.settings.appRuntimePath = document.getElementById('settingsAppRuntimePath').value;
@@ -975,6 +979,15 @@
         limitBox.value = this.settings.maxCacheGB;
       }
 
+      var scoutAutoUpgradeBox = document.getElementById('settingsScoutAutoUpgrade');
+      if (scoutAutoUpgradeBox) this.settings.scoutAutoUpgradeDatabases = !!scoutAutoUpgradeBox.checked;
+      var scoutBackupBox = document.getElementById('settingsScoutBackupUpgrade');
+      if (scoutBackupBox) this.settings.scoutBackupBeforeUpgrade = !!scoutBackupBox.checked;
+      var scoutQualitySel = document.getElementById('settingsScoutQuality');
+      if (scoutQualitySel && scoutQualitySel.value) this.settings.scoutIndexingQuality = scoutQualitySel.value;
+      var scoutDeviceSel = document.getElementById('settingsScoutDevice');
+      if (scoutDeviceSel && scoutDeviceSel.value) this.settings.scoutComputeDevice = scoutDeviceSel.value;
+
       if (this.settings.syncThemeWithApp) {
         // clearing the hash forces the pull. the watcher skips a theme it has
         // already seen, so re-enabling after picking a colour by hand would
@@ -988,6 +1001,25 @@
 
       this.applyTimestampVisibility(this.settings.showClipTimestamps);
       window.StorageManager.saveSettings(this.settings);
+
+      var scoutDeviceChanged = (this.settings.scoutComputeDevice || 'auto') !== prevScoutDevice;
+      var scoutQualityChanged = (this.settings.scoutIndexingQuality || 'balanced') !== prevScoutQuality;
+      var scoutAutoUpgradeEnabled = !prevScoutAutoUpgrade && !!this.settings.scoutAutoUpgradeDatabases;
+
+      if (scoutDeviceChanged) {
+        if (window.ScoutHandler && typeof window.ScoutHandler.unloadModel === 'function') {
+          var isScoutBusy = typeof window.ScoutHandler.isBusy === 'function' && window.ScoutHandler.isBusy();
+          if (!isScoutBusy) {
+            window.ScoutHandler.unloadModel();
+          }
+        }
+      }
+      if ((scoutDeviceChanged || scoutQualityChanged) && window.ScoutPanel && typeof window.ScoutPanel.syncSettingsFromApp === 'function') {
+        window.ScoutPanel.syncSettingsFromApp();
+      }
+      if (scoutAutoUpgradeEnabled && window.ScoutPanel && typeof window.ScoutPanel.onAutoUpgradeEnabled === 'function') {
+        window.ScoutPanel.onAutoUpgradeEnabled();
+      }
     },
 
     applyAccentColor: function (color, gradient) {
@@ -1566,7 +1598,7 @@
       this.closeResetConfirmModal();
 
       if (window.ScoutHandler && typeof window.ScoutHandler.unloadModel === 'function') {
-        window.ScoutHandler.unloadModel();
+        window.ScoutHandler.unloadModel({ force: true });
       }
 
       window.StorageManager.removeItem('setup_complete');

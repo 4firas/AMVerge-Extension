@@ -1183,6 +1183,7 @@ function testMainFactoryResetAndAiInstallModal() {
   };
 
   let unloaded = false;
+  let unloadOpts = null;
   let storeCleared = false;
   let scoutSynced = false;
   let setupShown = false;
@@ -1194,7 +1195,7 @@ function testMainFactoryResetAndAiInstallModal() {
     getItem: (_k, d) => d,
     setItem() {}
   };
-  ctx.window.ScoutHandler = { unloadModel: () => { unloaded = true; } };
+  ctx.window.ScoutHandler = { unloadModel: (opts) => { unloaded = true; unloadOpts = opts; } };
   ctx.window.ScoutStore = { clear: () => { storeCleared = true; } };
   ctx.window.ScoutPanel = { syncVisibility: () => { scoutSynced = true; } };
   ctx.window.ToolsSetup = { show: () => { setupShown = true; }, _resolvedPython: 'x' };
@@ -1231,6 +1232,7 @@ function testMainFactoryResetAndAiInstallModal() {
   app.executeFactoryReset();
 
   assert.strictEqual(unloaded, true);
+  assert.strictEqual(unloadOpts && unloadOpts.force, true);
   assert.strictEqual(storeCleared, true);
   assert.strictEqual(scoutSynced, true);
   assert.strictEqual(setupShown, true);
@@ -1249,14 +1251,483 @@ function testMainFactoryResetAndAiInstallModal() {
   assert.strictEqual(overlayA.style.display, '');
 }
 
+function testScoutStoreParitySettingsAndHelpers() {
+  const winCtx = makeBaseContext({
+    process: { env: {}, platform: 'win32', pid: 220 }
+  });
+  winCtx.window.FileSystem = { isWindows: () => true };
+  loadScript(winCtx, 'AMVerge/js/utils/scoutStore.js');
+  const store = winCtx.window.ScoutStore;
+
+  const initSettings = store.getSettings();
+  assert.strictEqual(initSettings, store.get().settings);
+  assert.strictEqual(initSettings.similarThreshold, 0.90);
+  assert.strictEqual(initSettings.lastIndexDetection, 'keyframe_detection');
+  assert.deepStrictEqual(Array.from(initSettings.startSubjects), []);
+  assert.strictEqual(initSettings.includeUnclear, false);
+
+  store.updateSettings({ similarThreshold: 0.12 });
+  assert.strictEqual(store.getSettings().similarThreshold, 0.50);
+  store.updateSettings({ similarThreshold: 1.45 });
+  assert.strictEqual(store.getSettings().similarThreshold, 0.99);
+  store.updateSettings({ similarThreshold: '0.82' });
+  assert.strictEqual(store.getSettings().similarThreshold, 0.82);
+  store.updateSettings({ similarThreshold: 'invalid' });
+  assert.strictEqual(store.getSettings().similarThreshold, 0.90);
+
+  store.updateSettings({ lastIndexDetection: 'transnetv2_gpu' });
+  assert.strictEqual(store.getSettings().lastIndexDetection, 'transnetv2_gpu');
+  store.updateSettings({ lastIndexDetection: 'single_scene' });
+  assert.strictEqual(store.getSettings().lastIndexDetection, 'single_scene');
+  store.updateSettings({ lastIndexDetection: 'unknown_mode' });
+  assert.strictEqual(store.getSettings().lastIndexDetection, 'keyframe_detection');
+
+  store.updateSettings({
+    startSubjects: ['right', 'down-left', 'still', 'unclear', 'bogus', 'right', 99],
+    includeUnclear: 1
+  });
+  assert.deepStrictEqual(Array.from(store.getSettings().startSubjects), ['right', 'down-left', 'still', 'unclear']);
+  assert.strictEqual(store.getSettings().includeUnclear, true);
+
+  store.setVideosHidden(['C:\\Anime\\Ep01.mp4', 'c:/anime/ep01.mp4', 'C:\\Anime\\Ep02.mp4'], true);
+  assert.strictEqual(store.get().hiddenVideos.length, 2);
+  assert.strictEqual(store.isVideoHidden('c:/anime/ep01.mp4'), true);
+  assert.strictEqual(store.isVideoHidden('c:/anime/ep02.mp4'), true);
+
+  store.setVideosHidden(['c:/anime/ep01.mp4'], false);
+  assert.strictEqual(store.isVideoHidden('C:\\Anime\\Ep01.mp4'), false);
+  assert.strictEqual(store.isVideoHidden('C:\\Anime\\Ep02.mp4'), true);
+
+  store.setVideosHidden(['C:\\Anime\\Ep02.mp4'], false);
+  assert.strictEqual(store.get().hiddenVideos.length, 0);
+
+  store.addExternalPath('E:\\Ext\\Keep.scoutdb');
+  store.unloadPath('C:\\Root\\Local.scoutdb');
+  assert.strictEqual(store.isPathUnloaded('c:/root/local.scoutdb'), true);
+  assert.strictEqual(store.get().externalPaths.length, 1);
+
+  assert.strictEqual(store.restorePath('c:/root/local.scoutdb'), true);
+  assert.strictEqual(store.isPathUnloaded('C:\\Root\\Local.scoutdb'), false);
+  assert.strictEqual(store.get().externalPaths.length, 1);
+  assert.strictEqual(store.restorePath('C:\\Root\\Local.scoutdb'), false);
+
+  const hydratedCtx = makeBaseContext({
+    process: { env: {}, platform: 'darwin', pid: 221 }
+  });
+  hydratedCtx.window.FileSystem = { isWindows: () => false };
+  hydratedCtx.localStorage.setItem('amverge_scout_v1', JSON.stringify({
+    settings: {
+      similarThreshold: 0.25,
+      lastIndexDetection: 'bad_val',
+      startSubjects: ['up-right', 'invalid', 'up-right', 'left'],
+      includeUnclear: true
+    }
+  }));
+  loadScript(hydratedCtx, 'AMVerge/js/utils/scoutStore.js');
+  const hydrated = hydratedCtx.window.ScoutStore.getSettings();
+  assert.strictEqual(hydrated.similarThreshold, 0.50);
+  assert.strictEqual(hydrated.lastIndexDetection, 'keyframe_detection');
+  assert.deepStrictEqual(Array.from(hydrated.startSubjects), ['up-right', 'left']);
+  assert.strictEqual(hydrated.includeUnclear, true);
+}
+
+async function testScoutHandlerParityApi() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amverge-scout-p-'));
+  const scoutRoot = path.join(tmpDir, 'scout-root');
+  const spawned = [];
+  let spawnBehavior = null;
+
+  const ctx = makeBaseContext({
+    process: { env: {}, platform: 'darwin', pid: 666 }
+  });
+  ctx.window.App = {
+    _resolveCliCandidates: () => [
+      { command: 'amverge', prefix: [] }
+    ]
+  };
+  ctx.window.FileSystem = {
+    fs,
+    path,
+    os,
+    isWindows: () => false,
+    fileExists: (p) => fs.existsSync(p),
+    getSceneScoutDir: () => scoutRoot,
+    getAppProcessEnv: () => ({ AMVERGE_SCENE_SCOUT_DIR: scoutRoot }),
+    childProcess: {
+      spawn(cmd, args, opts) {
+        const proc = makeMockProc(2000 + spawned.length);
+        const rec = { cmd, args, opts, proc };
+        spawned.push(rec);
+        if (spawnBehavior) spawnBehavior(rec);
+        return proc;
+      }
+    }
+  };
+
+  loadScript(ctx, 'AMVerge/js/utils/scoutHandler.js');
+  const handler = ctx.window.ScoutHandler;
+
+  assert.strictEqual(handler.getRoot(), scoutRoot);
+  assert.strictEqual(handler.isDaemonRunning(), false);
+  assert.strictEqual(handler.isBusy(), false);
+
+  const initialSnap = handler.getDaemonState();
+  assert.strictEqual(initialSnap.running, false);
+  assert.strictEqual(initialSnap.loaded, false);
+  assert.strictEqual(initialSnap.standby, false);
+  assert.strictEqual(initialSnap.loading, false);
+  assert.strictEqual(initialSnap.device, 'auto');
+  assert.strictEqual(initialSnap.backend, null);
+  assert.strictEqual(initialSnap.deviceName, null);
+  assert.deepStrictEqual(Array.from(initialSnap.decodeBackends), []);
+  initialSnap.running = true;
+  initialSnap.decodeBackends.push('mutated');
+  assert.strictEqual(handler.getDaemonState().running, false);
+  assert.strictEqual(handler.getDaemonState().decodeBackends.length, 0);
+
+  const stoppedStatus = await new Promise((resolve, reject) => {
+    handler.daemonStatus((err, st) => (err ? reject(err) : resolve(st)));
+  });
+  assert.strictEqual(spawned.length, 0, 'daemonStatus must NOT spawn daemon when stopped');
+  assert.strictEqual(stoppedStatus.running, false);
+  assert.strictEqual(stoppedStatus.backend, null);
+  assert.strictEqual(stoppedStatus.deviceName, null);
+  assert.deepStrictEqual(Array.from(stoppedStatus.decodeBackends), []);
+
+  const stoppedStandby = await new Promise((resolve, reject) => {
+    handler.standbyModel((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(stoppedStandby.state, 'unloaded');
+  const stoppedActivate = await new Promise((resolve, reject) => {
+    handler.activateModel((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(stoppedActivate.state, 'unloaded');
+  assert.strictEqual(spawned.length, 0, 'standbyModel/activateModel must NOT spawn daemon when stopped');
+
+  const events = [];
+  let unsubEvents = 0;
+  const unsub1 = handler.onDaemonStateChange((st) => { events.push(st); });
+  const unsub2 = handler.onDaemonStateChange(() => { unsubEvents++; });
+  const unsubThrow = handler.onDaemonStateChange(() => { throw new Error('listener boom'); });
+
+  let statusReqCount = 0;
+  let standbyReply = 'busy';
+  let holdAddReply = null;
+  spawnBehavior = (rec) => {
+    if (rec.args.indexOf('daemon') !== -1) {
+      rec.proc.stdin.onWrite = (raw) => {
+        const msg = JSON.parse(raw.trim());
+        if (msg.action === 'shutdown') return;
+        if (msg.action === 'search') {
+          setImmediate(() => {
+            rec.proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'progress', stage: 'loading_model', done: 25, total: 100 }) + '\n');
+            rec.proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', results: [], flow: null }) + '\n');
+          });
+        } else if (msg.action === 'status') {
+          statusReqCount++;
+          setImmediate(() => {
+            rec.proc.stdout.emit('data', JSON.stringify({
+              id: msg.id,
+              status: 'ok',
+              loaded: true,
+              standby: false,
+              device: 'cuda:0',
+              backend: 'cuda',
+              device_name: 'NVIDIA RTX 4090',
+              decode_backends: ['nvdec', 'ffmpeg']
+            }) + '\n');
+          });
+        } else if (msg.action === 'standby') {
+          const replyState = standbyReply;
+          setImmediate(() => {
+            rec.proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', state: replyState }) + '\n');
+          });
+        } else if (msg.action === 'activate') {
+          setImmediate(() => {
+            rec.proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', state: 'active' }) + '\n');
+          });
+        } else if (msg.action === 'add') {
+          holdAddReply = () => {
+            rec.proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', done: true, scenes: 1 }) + '\n');
+          };
+        }
+      };
+    }
+  };
+
+  await new Promise((resolve, reject) => {
+    handler.search({ query: 'rain', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.strictEqual(spawned.length, 1);
+  assert.strictEqual(handler.isDaemonRunning(), true);
+  assert.strictEqual(statusReqCount, 1, 'Expected automatic one-time daemonStatus refresh after first model load');
+  assert.ok(events.some((e) => e.running === true && e.loaded === false && e.device === 'cuda:0'));
+  assert.ok(events.some((e) => e.running === true && e.loading === true));
+  assert.ok(events.some((e) => e.running === true && e.loaded === true && e.loading === false));
+  const afterLoad = handler.getDaemonState();
+  assert.strictEqual(afterLoad.running, true);
+  assert.strictEqual(afterLoad.loaded, true);
+  assert.strictEqual(afterLoad.standby, false);
+  assert.strictEqual(afterLoad.loading, false);
+  assert.strictEqual(afterLoad.backend, 'cuda');
+  assert.strictEqual(afterLoad.deviceName, 'NVIDIA RTX 4090');
+  assert.deepStrictEqual(Array.from(afterLoad.decodeBackends), ['nvdec', 'ffmpeg']);
+
+  unsub2();
+  unsubThrow();
+  const prevUnsubCount = unsubEvents;
+
+  await new Promise((resolve, reject) => {
+    handler.search({ query: 'sky', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(statusReqCount, 1, 'Second search must not spam redundant status refresh');
+
+  const liveStatus = await new Promise((resolve, reject) => {
+    handler.daemonStatus((err, st) => (err ? reject(err) : resolve(st)));
+  });
+  assert.strictEqual(spawned.length, 1, 'daemonStatus must reuse existing cuda:0 daemon without respawning');
+  assert.strictEqual(liveStatus.running, true);
+  assert.strictEqual(liveStatus.deviceName, 'NVIDIA RTX 4090');
+  assert.deepStrictEqual(Array.from(liveStatus.decodeBackends), ['nvdec', 'ffmpeg']);
+
+  standbyReply = 'busy';
+  const busyStandbyRes = await new Promise((resolve, reject) => {
+    handler.standbyModel((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(busyStandbyRes.state, 'busy');
+  assert.strictEqual(handler.getDaemonState().standby, false);
+
+  standbyReply = 'standby';
+  const standbyRes = await new Promise((resolve, reject) => {
+    handler.standbyModel((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(standbyRes.state, 'standby');
+  assert.strictEqual(handler.getDaemonState().standby, true);
+  assert.strictEqual(events[events.length - 1].standby, true);
+  assert.strictEqual(unsubEvents, prevUnsubCount, 'Unsubscribed listener must not receive further events');
+
+  const activateRes = await new Promise((resolve, reject) => {
+    handler.activateModel((err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(activateRes.state, 'active');
+  assert.strictEqual(handler.getDaemonState().standby, false);
+  assert.strictEqual(handler.getDaemonState().loaded, true);
+
+  let addCbErr = null;
+  handler.addVideo({ videoPath: '/v/busy.mp4', database: '/db/a.scoutdb', device: 'cuda:0' }, (err) => { addCbErr = err; });
+  assert.strictEqual(handler.isBusy(), true);
+  assert.ok(holdAddReply);
+
+  const busyUnloadErr = await new Promise((resolve) => {
+    handler.unloadModel((err) => resolve(err));
+  });
+  assert.ok(busyUnloadErr);
+  assert.strictEqual(busyUnloadErr.code, 'BUSY');
+  assert.strictEqual(handler.isDaemonRunning(), true, 'BUSY unloadModel must keep daemon running');
+
+  const forceUnloadRes = await new Promise((resolve, reject) => {
+    handler.unloadModel({ force: true }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(forceUnloadRes.state, 'unloaded');
+  assert.strictEqual(handler.isBusy(), false);
+  assert.strictEqual(handler.isDaemonRunning(), false);
+  assert.ok(addCbErr);
+  assert.strictEqual(handler.getDaemonState().running, false);
+  assert.strictEqual(handler.getDaemonState().backend, null);
+
+  await new Promise((resolve, reject) => {
+    handler.search({ query: 'exit-test', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+  assert.strictEqual(handler.isDaemonRunning(), true);
+  const daemonRec2 = spawned[spawned.length - 1];
+  daemonRec2.proc.emit('exit', 1);
+  assert.strictEqual(handler.isDaemonRunning(), false);
+  assert.strictEqual(handler.getDaemonState().running, false);
+  assert.strictEqual(events[events.length - 1].running, false);
+  daemonRec2.proc.emit('close', 1);
+  unsub1();
+
+  spawned.length = 0;
+  let motionProc = null;
+  spawnBehavior = (rec) => {
+    if (rec.args.indexOf('motion') !== -1) {
+      motionProc = rec.proc;
+    }
+  };
+  const motionProg = [];
+  let motionDoneRes = null;
+  handler.backfillMotion('/db/a.scoutdb', {
+    trackActive: true,
+    onProgress: (p) => motionProg.push(p)
+  }, (err, res) => {
+    assert.strictEqual(err, null);
+    motionDoneRes = res;
+  });
+  assert.ok(motionProc);
+  assert.strictEqual(handler.isBusy(), true);
+  assert.deepStrictEqual(
+    Array.from(spawned[0].args),
+    ['scout', 'motion', '--db', '/db/a.scoutdb', '--root', scoutRoot, '--json']
+  );
+  motionProc.stdout.emit('data', '{"stage":"motion","done":5,"total":20}\n');
+  motionProc.stdout.emit('data', '{"done":true,"scenes":20,"database":"/db/a.scoutdb"}\n');
+  motionProc.emit('close', 0);
+  assert.strictEqual(handler.isBusy(), false);
+  assert.strictEqual(motionProg.length, 1);
+  assert.strictEqual(motionProg[0].stage, 'motion');
+  assert.strictEqual(motionProg[0].done, 5);
+  assert.strictEqual(motionProg[0].total, 20);
+  assert.strictEqual(motionDoneRes.scenes, 20);
+
+  spawned.length = 0;
+  spawnBehavior = (rec) => {
+    if (rec.args.indexOf('clip-motion') !== -1) {
+      setImmediate(() => {
+        rec.proc.stdout.emit('data', JSON.stringify({
+          motion: {
+            start: { subject: 'right', camera: 'pan-left', speed: 'fast' },
+            end: { subject: 'still', camera: 'static', speed: 'slow' }
+          }
+        }));
+        rec.proc.emit('close', 0);
+      });
+    }
+  };
+  const clipMotionRes = await new Promise((resolve, reject) => {
+    handler.clipMotion('-clip.mp4', { startMs: 1200.4, endMs: 4500.6 }, (err, m) => (err ? reject(err) : resolve(m)));
+  });
+  assert.deepStrictEqual(
+    Array.from(spawned[0].args),
+    ['scout', 'clip-motion', '--start-ms', '1200', '--end-ms', '4501', '--json', '--', '-clip.mp4']
+  );
+  assert.strictEqual(clipMotionRes.start.subject, 'right');
+  assert.strictEqual(clipMotionRes.end.camera, 'static');
+
+  spawned.length = 0;
+  const emptyClipRes = await new Promise((resolve, reject) => {
+    handler.clipMotion('', (err, m) => (err ? reject(err) : resolve(m)));
+  });
+  assert.strictEqual(emptyClipRes, null);
+  assert.strictEqual(spawned.length, 0);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+function testMainSaveSettingsScoutParity() {
+  const elements = {};
+  function getOrCreate(id) {
+    if (!elements[id]) {
+      elements[id] = {
+        value: '',
+        checked: false,
+        style: {},
+        classList: { toggle() {}, add() {}, remove() {}, contains: () => false }
+      };
+    }
+    return elements[id];
+  }
+
+  const savedSnapshots = [];
+  let unloadCalls = 0;
+  let syncCalls = 0;
+  let autoUpgradeCalls = 0;
+  let busyFlag = false;
+
+  const ctx = makeBaseContext();
+  ctx.document = {
+    body: { classList: { toggle() {} } },
+    documentElement: { style: { setProperty() {} } },
+    getElementById: (id) => getOrCreate(id),
+    querySelectorAll: () => [],
+    addEventListener() {}
+  };
+  ctx.window.StorageManager = {
+    saveSettings: (s) => { savedSnapshots.push(JSON.parse(JSON.stringify(s))); },
+    loadSettings: () => ({}),
+    removeItem() {},
+    getItem: (_k, d) => d,
+    setItem() {}
+  };
+  ctx.window.ScoutHandler = {
+    isBusy: () => busyFlag,
+    unloadModel: () => { unloadCalls++; }
+  };
+  ctx.window.ScoutPanel = {
+    syncSettingsFromApp: () => { syncCalls++; },
+    onAutoUpgradeEnabled: () => { autoUpgradeCalls++; }
+  };
+  ctx.window.addEventListener = (ev, fn) => {
+    if (ev === 'DOMContentLoaded') fn();
+  };
+
+  loadScript(ctx, 'AMVerge/js/main.js', (src) => src.replace('App.init();', ''));
+  const app = ctx.window.App;
+
+  getOrCreate('settingsPythonPath').value = '';
+  getOrCreate('settingsOutputDir').value = '';
+  getOrCreate('settingsAppRuntimePath').value = '';
+  getOrCreate('settingsAppEpisodesPath').value = '';
+  getOrCreate('settingsDetectionMethod').value = 'keyframe_detection';
+  getOrCreate('settingsLayerPrefix').value = 'AMVerge_';
+  getOrCreate('settingsAutoScale').checked = true;
+  getOrCreate('settingsShowTimestamps').checked = true;
+  getOrCreate('settingsSyncTheme').checked = false;
+  getOrCreate('settingsMaxCacheGB').value = '20';
+
+  app.settings.scoutAutoUpgradeDatabases = false;
+  getOrCreate('settingsScoutAutoUpgrade').checked = true;
+  getOrCreate('settingsScoutBackupUpgrade').checked = false;
+  getOrCreate('settingsScoutQuality').value = 'thorough';
+  getOrCreate('settingsScoutDevice').value = 'cuda:0';
+
+  app.saveSettings();
+  assert.strictEqual(app.settings.scoutAutoUpgradeDatabases, true);
+  assert.strictEqual(app.settings.scoutBackupBeforeUpgrade, false);
+  assert.strictEqual(app.settings.scoutIndexingQuality, 'thorough');
+  assert.strictEqual(app.settings.scoutComputeDevice, 'cuda:0');
+  assert.strictEqual(savedSnapshots.length, 1);
+  assert.strictEqual(savedSnapshots[0].scoutComputeDevice, 'cuda:0');
+  assert.strictEqual(savedSnapshots[0].scoutIndexingQuality, 'thorough');
+  assert.strictEqual(savedSnapshots[0].scoutAutoUpgradeDatabases, true);
+  assert.strictEqual(savedSnapshots[0].scoutBackupBeforeUpgrade, false);
+  assert.strictEqual(autoUpgradeCalls, 1, 'Expected onAutoUpgradeEnabled on false -> true transition');
+  assert.strictEqual(unloadCalls, 1, 'Expected unloadModel on device change when not busy');
+  assert.strictEqual(syncCalls, 1, 'Expected syncSettingsFromApp once when device and quality changed');
+
+  getOrCreate('settingsScoutQuality').value = 'instant';
+  app.saveSettings();
+  assert.strictEqual(app.settings.scoutIndexingQuality, 'instant');
+  assert.strictEqual(autoUpgradeCalls, 1, 'Must NOT re-trigger onAutoUpgradeEnabled on true -> true');
+  assert.strictEqual(unloadCalls, 1, 'Must NOT unload when device did not change');
+  assert.strictEqual(syncCalls, 2, 'Expected syncSettingsFromApp when quality changed');
+
+  busyFlag = true;
+  getOrCreate('settingsScoutDevice').value = 'cpu';
+  app.saveSettings();
+  assert.strictEqual(app.settings.scoutComputeDevice, 'cpu');
+  assert.strictEqual(unloadCalls, 1, 'Must NOT call unloadModel when ScoutHandler.isBusy() is true');
+  assert.strictEqual(syncCalls, 3);
+
+  getOrCreate('settingsScoutAutoUpgrade').checked = false;
+  app.saveSettings();
+  assert.strictEqual(app.settings.scoutAutoUpgradeDatabases, false);
+  assert.strictEqual(autoUpgradeCalls, 1);
+}
+
 const tests = [
   testNodeSyntaxCheckAllJs,
   testStrictEs5AndNoComments,
   testFileSystemFixes,
   testScoutStorePathNormalization,
+  testScoutStoreParitySettingsAndHelpers,
   testScoutHandlerMockedDaemonAndCli,
+  testScoutHandlerParityApi,
   testHostJsxExtendScript,
-  testMainFactoryResetAndAiInstallModal
+  testMainFactoryResetAndAiInstallModal,
+  testMainSaveSettingsScoutParity
 ];
 
 let totalPassed = 0;
