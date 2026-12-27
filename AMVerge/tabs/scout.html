@@ -1,0 +1,327 @@
+<div id="page-scout" class="page">
+  <div class="scout-layout">
+    <!-- Left Collections Sidebar -->
+    <aside class="scout-sidebar" id="scoutSidebar">
+      <div class="scout-sidebar-head">
+        <span class="scout-sidebar-title">Collections</span>
+        <div class="scout-sidebar-actions">
+          <button type="button" class="scout-icon-btn" title="New collection" onclick="ScoutPanel.openCreateModal()">+</button>
+          <button type="button" class="scout-icon-btn" title="Open existing .scoutdb" onclick="ScoutPanel.openExistingDb()">
+            <svg class="icon"><use href="#icon-folder-open"/></svg>
+          </button>
+          <button type="button" class="scout-icon-btn" title="Refresh collections" onclick="ScoutPanel.refreshDatabases()">
+            <svg class="icon"><use href="#icon-sync"/></svg>
+          </button>
+          <button type="button" class="scout-icon-btn scout-sidebar-close-btn" title="Close collections" onclick="ScoutPanel.toggleSidebar()">
+            <svg class="icon"><use href="#icon-x"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="scout-db-list" id="scoutDbList">
+        <div class="scout-empty-hint">Loading collections...</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="scout-main">
+      <!-- Pack Missing Banner -->
+      <div id="scoutPackBanner" class="scout-banner" style="display:none">
+        <svg class="icon"><use href="#icon-warn"/></svg>
+        <span>Scene Scout AI pack is not installed.</span>
+        <button type="button" class="button button-small button-accent" onclick="ScoutPanel.installPack('scout')">Install Scout Pack</button>
+      </div>
+
+      <!-- Progress Bar -->
+      <div id="scoutProgressWrap" class="scout-progress-wrap" style="display:none">
+        <div class="scout-progress-head">
+          <span id="scoutProgressLabel" class="scout-progress-label">Indexing...</span>
+          <span id="scoutProgressPct" class="scout-progress-pct">0%</span>
+          <button type="button" class="button button-small button-danger" onclick="ScoutPanel.cancelOperation()">Cancel</button>
+        </div>
+        <div class="progress-bar">
+          <div class="progress-fill" id="scoutProgressFill" style="width:0%"></div>
+        </div>
+      </div>
+
+      <!-- Hero View (First-Visit Onboarding) -->
+      <div id="scoutHeroView" class="scout-hero">
+        <div class="scout-hero-topbar">
+          <button type="button" class="button button-small" onclick="ScoutPanel.toggleSidebar()" title="Collections">
+            <svg class="icon"><use href="#icon-layers"/></svg><span>Collections</span>
+          </button>
+        </div>
+        <div class="scout-hero-inner">
+          <div class="scene-scout-hero-logo-wrap">
+            <div id="scoutHeroLogo" class="scene-scout-logo" role="img" aria-label="Scene Scout"></div>
+            <div class="scene-scout-logo-credits">
+              <span class="scene-scout-logo-credit">Developed by: <button type="button" class="scene-scout-credit-link" onclick="App.openExternalUrl('https://www.youtube.com/@sonicfreak1111')">Mark-Shun/Sonicfreak1111</button></span>
+              <span class="scene-scout-logo-credit">Logo by: <button type="button" class="scene-scout-credit-link" onclick="App.openExternalUrl('https://4miwo.carrd.co/')">4miwo</button></span>
+            </div>
+          </div>
+
+          <div class="scout-hero-search">
+            <input type="text" id="scoutHeroInput" class="scout-search-input" placeholder="e.g. sword fight in the rain, dramatic sunset close-up..." autocomplete="off">
+            <button type="button" class="button button-accent" onclick="ScoutPanel.submitHeroSearch()">
+              <svg class="icon"><use href="#icon-scene-scout"/></svg><span>Search</span>
+            </button>
+          </div>
+
+          <div class="scout-hero-actions">
+            <button type="button" class="button button-small" onclick="ScoutPanel.enterMode('flow')">
+              <svg class="icon"><use href="#icon-play-circle"/></svg><span>Match / Flow Mode</span>
+            </button>
+            <button type="button" class="button button-small" onclick="ScoutPanel.openCreateModal()">
+              <span>+ New Collection</span>
+            </button>
+            <button type="button" class="button button-small" onclick="ScoutPanel.openAddEpisodesModal()">
+              <svg class="icon"><use href="#icon-import"/></svg><span>Add Videos</span>
+            </button>
+          </div>
+
+          <div class="scout-hero-steps">
+            <div class="scout-step"><span class="scout-step-num">1</span><span>Create or open a collection</span></div>
+            <div class="scout-step"><span class="scout-step-num">2</span><span>Index episodes or clips</span></div>
+            <div class="scout-step"><span class="scout-step-num">3</span><span>Search &amp; import trimmed to AE</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Workspace View -->
+      <div id="scoutActiveView" class="scout-active" style="display:none">
+        <!-- Toolbar -->
+        <div class="scout-toolbar">
+          <div class="scout-toolbar-left">
+            <button type="button" class="scout-icon-btn" id="scoutSidebarToggleBtn" title="Toggle collections sidebar" onclick="ScoutPanel.toggleSidebar()">
+              <svg class="icon"><use href="#icon-layers"/></svg>
+            </button>
+            <button type="button" class="scout-icon-btn" title="Back to Hero" onclick="ScoutPanel.showHero()">
+              <svg class="icon"><use href="#icon-chevron-left"/></svg>
+            </button>
+            <button type="button" class="button button-small" onclick="ScoutPanel.openAddEpisodesModal()" title="Add videos to a collection">
+              <svg class="icon"><use href="#icon-import"/></svg><span>Add Videos</span>
+            </button>
+            <div class="scout-mode-tabs">
+              <button type="button" class="scout-mode-btn active" id="scoutModeSearchBtn" onclick="ScoutPanel.setMode('search')">Search</button>
+              <button type="button" class="scout-mode-btn" id="scoutModeFlowBtn" onclick="ScoutPanel.setMode('flow')">Flow / Match</button>
+            </div>
+          </div>
+
+          <div class="scout-toolbar-right">
+            <span id="scoutSelCount" class="scout-sel-count" style="display:none">0 selected</span>
+            <button type="button" class="button button-small button-accent" id="scoutImportSelBtn" style="display:none" onclick="ScoutPanel.importSelectedToAE()">
+              <svg class="icon"><use href="#icon-import"/></svg><span>Import</span>
+            </button>
+            <button type="button" class="scout-icon-btn" id="scoutSettingsBtn" title="Search settings" onclick="ScoutPanel.toggleSettingsPopover()">
+              <svg class="icon"><use href="#icon-settings"/></svg>
+            </button>
+          </div>
+
+          <!-- Settings Popover -->
+          <div id="scoutSettingsPopover" class="scout-popover" style="display:none">
+            <div class="scout-pop-row">
+              <span class="scout-pop-label">Results (top-k)</span>
+              <div class="scout-topk-presets">
+                <button type="button" class="scout-chip" data-topk="12" onclick="ScoutPanel.setTopK(12)">12</button>
+                <button type="button" class="scout-chip" data-topk="24" onclick="ScoutPanel.setTopK(24)">24</button>
+                <button type="button" class="scout-chip" data-topk="48" onclick="ScoutPanel.setTopK(48)">48</button>
+                <button type="button" class="scout-chip" data-topk="96" onclick="ScoutPanel.setTopK(96)">96</button>
+                <button type="button" class="scout-chip" data-topk="200" onclick="ScoutPanel.setTopK(200)">200</button>
+                <input type="number" id="scoutTopKCustom" class="scout-pop-input" min="1" max="500" onchange="ScoutPanel.setTopK(this.value)">
+              </div>
+            </div>
+            <label class="scout-pop-check">
+              <span class="custom-checkbox"><input type="checkbox" id="scoutHideSimilarChk" onchange="ScoutPanel.toggleHideSimilar(this.checked)"><span class="checkmark"></span></span>
+              <span>Hide duplicate scenes</span>
+            </label>
+            <label class="scout-pop-check">
+              <span class="custom-checkbox"><input type="checkbox" id="scoutSkipEdgesChk" onchange="ScoutPanel.toggleSkipEdges(this.checked)"><span class="checkmark"></span></span>
+              <span>Skip OP/ED edges (2m 30s)</span>
+            </label>
+            <div class="scout-pop-row">
+              <span class="scout-pop-label">Indexing quality</span>
+              <select id="scoutQualitySelect" class="settings-select" onchange="ScoutPanel.setIndexingQuality(this.value)">
+                <option value="instant">Instant</option>
+                <option value="fast">Fast</option>
+                <option value="balanced">Balanced</option>
+                <option value="thorough">Thorough</option>
+              </select>
+            </div>
+            <div class="scout-pop-row">
+              <span class="scout-pop-label">Compute device</span>
+              <select id="scoutDeviceSelect" class="settings-select" onchange="ScoutPanel.setComputeDevice(this.value)">
+                <option value="auto">Auto</option>
+                <option value="gpu">GPU</option>
+                <option value="cpu">CPU</option>
+              </select>
+            </div>
+            <div class="scout-pop-footer">
+              <button type="button" class="button button-small" onclick="ScoutPanel.freeMemory()">
+                <svg class="icon"><use href="#icon-cpu"/></svg><span>Free AI memory</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Search Mode View -->
+        <div id="scoutSearchView" class="scout-view">
+          <div class="scout-search-bar">
+            <input type="text" id="scoutSearchInput" class="scout-search-input" placeholder="Describe a scene or paste an image..." autocomplete="off">
+            <button type="button" class="scout-icon-btn" id="scoutPickImgBtn" title="Attach reference image (or Ctrl+V)" onclick="ScoutPanel.pickReferenceImage()">
+              <svg class="icon"><use href="#icon-image"/></svg>
+            </button>
+            <button type="button" class="scout-icon-btn" id="scoutClearSearchBtn" title="Clear" onclick="ScoutPanel.clearSearch()" style="display:none">
+              <svg class="icon"><use href="#icon-x"/></svg>
+            </button>
+            <button type="button" class="button button-small button-accent" id="scoutSearchSubmitBtn" onclick="ScoutPanel.runSearch()">
+              <svg class="icon"><use href="#icon-search"/></svg><span>Search</span>
+            </button>
+          </div>
+          <div id="scoutRefImgBar" class="scout-ref-bar" style="display:none">
+            <div class="scout-ref-chip">
+              <img id="scoutRefImgThumb" class="scout-ref-thumb" src="" alt="">
+              <span id="scoutRefImgName" class="scout-ref-name"></span>
+              <button type="button" class="scout-icon-btn" title="Remove reference image" onclick="ScoutPanel.clearReferenceImage()">&#10005;</button>
+            </div>
+            <div id="scoutHybridWrap" class="scout-hybrid-wrap" style="display:none">
+              <span class="scout-hybrid-lbl">Image</span>
+              <input type="range" id="scoutHybridSlider" class="scout-hybrid-slider" min="0" max="100" value="50" oninput="ScoutPanel.setHybridWeight(this.value)">
+              <span class="scout-hybrid-lbl">Text</span>
+            </div>
+          </div>
+          <div id="scoutStatusMsg" class="scout-status-msg" style="display:none"></div>
+          <div id="scoutResultsGrid" class="clips-grid scout-results-grid"></div>
+        </div>
+
+        <!-- Flow / Match Mode View -->
+        <div id="scoutFlowView" class="scout-view scout-flow-view" style="display:none">
+          <div class="scout-flow-top" id="scoutFlowTop">
+            <div class="scout-flow-controls">
+              <button type="button" class="button button-small" onclick="ScoutPanel.pickFlowClip()">
+                <svg class="icon"><use href="#icon-video"/></svg><span>Pick Reference Clip</span>
+              </button>
+              <span id="scoutFlowClipName" class="scout-flow-clip-name">No clip selected</span>
+              <input type="text" id="scoutFlowQueryInput" class="scout-search-input scout-flow-query" placeholder="Optional text refinement..." autocomplete="off">
+              <button type="button" class="button button-small button-accent" onclick="ScoutPanel.runFlowSearch()">Match</button>
+            </div>
+            <div class="scout-flow-player-wrap" id="scoutFlowPlayerWrap">
+              <video id="scoutFlowVideo" class="scout-flow-video" controls muted playsinline></video>
+              <div id="scoutFlowPlaceholder" class="scout-flow-placeholder">Pick a reference clip or right-click any search hit &gt; Match / Flow</div>
+            </div>
+          </div>
+          <div class="scout-flow-splitter" id="scoutFlowSplitter" title="Drag to resize"></div>
+          <div class="scout-flow-bottom" id="scoutFlowBottom">
+            <div id="scoutFlowStatusMsg" class="scout-status-msg" style="display:none"></div>
+            <div id="scoutFlowResultsGrid" class="clips-grid scout-results-grid"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Collection Modal -->
+  <div id="scoutCreateDbModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:360px">
+      <h2 class="modal-title">New Collection</h2>
+      <p class="modal-desc">Create a new Scene Scout database (.scoutdb).</p>
+      <input type="text" id="scoutNewDbName" class="scout-search-input" placeholder="e.g. Jujutsu Kaisen S2" style="width:100%;margin-bottom:8px" oninput="ScoutPanel.updateCreateDbPreview()">
+      <div class="scout-create-path-row">
+        <span id="scoutNewDbPathPreview" class="scout-create-path-text" title=""></span>
+        <button type="button" class="button button-small" onclick="ScoutPanel.chooseCreateDbLocation()">Change location</button>
+      </div>
+      <div class="scout-modal-actions">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeCreateModal()">Cancel</button>
+        <button type="button" class="button button-small button-accent" onclick="ScoutPanel.confirmCreateDb()">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Episodes Modal -->
+  <div id="scoutAddEpisodesModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:380px">
+      <h2 class="modal-title">Add Videos to Collection</h2>
+      <div class="scout-modal-field">
+        <label>Collection</label>
+        <select id="scoutAddDbSelect" class="settings-select"></select>
+      </div>
+      <div class="scout-modal-field">
+        <label>Scene Detector</label>
+        <select id="scoutAddDetectorSelect" class="settings-select">
+          <option value="keyframe_detection">Keyframe (Fast)</option>
+          <option value="transnetv2_gpu">TransNetV2 (AI Accurate)</option>
+          <option value="single_scene">Single Scene (Whole Clip)</option>
+        </select>
+      </div>
+      <div class="scout-modal-field">
+        <label>Videos</label>
+        <div class="scout-add-btn-row">
+          <button type="button" class="button button-small" onclick="ScoutPanel.browseAddVideos()">Choose Video Files...</button>
+          <button type="button" class="button button-small" onclick="ScoutPanel.browseAddFolder()">Add Folder...</button>
+        </div>
+        <div id="scoutAddFilesList" class="scout-add-files-list">No files selected</div>
+      </div>
+      <div class="scout-modal-actions">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeAddEpisodesModal()">Cancel</button>
+        <button type="button" class="button button-small button-accent" onclick="ScoutPanel.confirmAddEpisodes()">Start Indexing</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Database Picker Prompt Modal -->
+  <div id="scoutDbPromptModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:340px">
+      <h2 class="modal-title">Select Collections</h2>
+      <p class="modal-desc">Choose at least one collection to search.</p>
+      <div id="scoutDbPromptList" class="scout-prompt-list"></div>
+      <div class="scout-modal-actions">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeDbPromptModal()">Cancel</button>
+        <button type="button" class="button button-small button-accent" onclick="ScoutPanel.confirmDbPrompt()">Continue</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Missing File Modal -->
+  <div id="scoutMissingFileModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:360px">
+      <h2 class="modal-title" style="color:#f59e0b">Source File Missing</h2>
+      <p id="scoutMissingFilePath" class="modal-desc" style="word-break:break-all"></p>
+      <div class="scout-modal-actions">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeMissingModal()">Cancel</button>
+        <button type="button" class="button button-small" onclick="ScoutPanel.relinkMissingFile()">Relink Folder</button>
+        <button type="button" class="button button-small button-danger" onclick="ScoutPanel.removeMissingVideo()">Remove</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Collection Modal -->
+  <div id="scoutRenameDbModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:340px">
+      <h2 class="modal-title">Rename Collection</h2>
+      <input type="text" id="scoutRenameDbInput" class="scout-search-input" style="width:100%;margin-bottom:12px">
+      <div class="scout-modal-actions">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeRenameModal()">Cancel</button>
+        <button type="button" class="button button-small button-accent" onclick="ScoutPanel.confirmRenameDb()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Action Modal (Zero Native Dialogs) -->
+  <div id="scoutConfirmModal" class="modal-overlay" style="display:none">
+    <div class="modal-content" style="max-width:340px;text-align:center">
+      <h2 class="modal-title" id="scoutConfirmTitle" style="color:#ef4444">Confirm</h2>
+      <p id="scoutConfirmDesc" class="modal-desc"></p>
+      <div class="scout-modal-actions scout-modal-actions-center">
+        <button type="button" class="button button-small" onclick="ScoutPanel.closeConfirmModal()">Cancel</button>
+        <button type="button" class="button button-small button-danger" onclick="ScoutPanel.executeConfirmAction()">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Menu -->
+  <div id="scoutContextMenu" class="scout-context-menu" style="display:none">
+    <button type="button" onclick="ScoutPanel.ctxImport()">Import to AE / Premiere</button>
+    <button type="button" onclick="ScoutPanel.ctxImportSpan()">Import spanning selected layer</button>
+    <button type="button" onclick="ScoutPanel.ctxFlow()">Match / Flow from clip</button>
+    <button type="button" onclick="ScoutPanel.ctxReveal()">Reveal source file</button>
+    <button type="button" onclick="ScoutPanel.ctxCopyTime()">Copy timestamp</button>
+  </div>
+</div>

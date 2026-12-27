@@ -22,7 +22,12 @@
       appFont: '',
       uiRadius: 8,
       compactMode: false,
-      theme: 'dark'
+      theme: 'dark',
+      sceneScoutEnabled: true,
+      scoutComputeDevice: 'auto',
+      scoutIndexingQuality: 'balanced',
+      scoutAutoUpgradeDatabases: true,
+      scoutBackupBeforeUpgrade: true
     },
 
     _currentVideo: null,
@@ -48,6 +53,9 @@
       this.applyTimestampVisibility(this.settings.showClipTimestamps !== false);
       if (window.ToolsPanel && window.ToolsPanel.syncVisibility) {
         window.ToolsPanel.syncVisibility();
+      }
+      if (window.ScoutPanel && window.ScoutPanel.syncVisibility) {
+        window.ScoutPanel.syncVisibility();
       }
       if (this.settings.syncThemeWithApp) {
         this.syncThemeFromApp(false);
@@ -135,6 +143,7 @@
       window.AiInstallModal.init(this);
       window.ToolsSetup.init(this);
       if (window.ToolsPanel) window.ToolsPanel.init();
+      if (window.ScoutPanel) window.ScoutPanel.init();
       window.HistoryPanel.init(this);
       window.CutProgressCard.init();
       window.CustomSelect.enhanceAll();
@@ -273,7 +282,7 @@
 
     // --- Tab switching ---
     switchTab: function (tab) {
-      var pages = ['home', 'tools', 'console', 'settings', 'history', 'changelog'];
+      var pages = ['home', 'scout', 'tools', 'console', 'settings', 'history', 'changelog'];
       for (var i = 0; i < pages.length; i++) {
         var el = document.getElementById('page-' + pages[i]);
         if (el) el.classList.toggle('active', pages[i] === tab);
@@ -287,8 +296,12 @@
       } else {
         if (window.ConsolePanel) window.ConsolePanel.deactivate();
       }
+      if (tab === 'scout') {
+        if (window.ScoutPanel) window.ScoutPanel.onActivate();
+      }
       if (tab === 'tools' || tab === 'settings') {
         if (window.ToolsPanel) window.ToolsPanel.refreshPackStatus();
+        if (tab === 'settings' && window.ScoutPanel) window.ScoutPanel.refreshPackStatus();
       }
       if (tab === 'history') {
         if (window.HistoryPanel) window.HistoryPanel.render();
@@ -1298,6 +1311,9 @@
           this.applyTimestampVisibility(this.settings.showClipTimestamps !== false);
       if (window.ToolsPanel && window.ToolsPanel.syncVisibility) {
         window.ToolsPanel.syncVisibility();
+      }
+      if (window.ScoutPanel && window.ScoutPanel.syncVisibility) {
+        window.ScoutPanel.syncVisibility();
       }
 
           if (window.SettingsPanel) {

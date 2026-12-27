@@ -1,5 +1,5 @@
 (function () {
-  var TABS = ["home", "tools", "console", "settings", "history", "changelog", "setup"];
+  var TABS = ["home", "scout", "tools", "console", "settings", "history", "changelog", "setup"];
   var html = {};
   for (var i = 0; i < TABS.length; i++) {
     try {

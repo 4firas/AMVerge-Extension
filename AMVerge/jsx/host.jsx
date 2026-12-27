@@ -364,6 +364,75 @@ function importSceneToAE(jsonStr) {
   return importClipToAE(data.filePath, data.layerName, data.autoScale, data.offset, data.prevDuration, data.sourceIn, data.sourceDuration, data.timelineStart);
 }
 
+// Batch import scenes into AE/Premiere in a single undo group
+// Receives JSON: { mode: "playhead"|"span_selected", autoScale: bool, clips: [{ filePath, layerName, sourceIn, sourceDuration }] }
+function importScenesBatchToAE(jsonStr) {
+  var data = {};
+  try {
+    data = (typeof JSON !== "undefined" && JSON.parse) ? JSON.parse(jsonStr) : eval("(" + jsonStr + ")");
+  } catch (e) {
+    return amvergeJson(false, "Invalid JSON input");
+  }
+
+  var clips = data.clips || [];
+  if (!clips.length) return amvergeJson(false, "No clips to import");
+
+  if (isPremiere()) {
+    var tPpro = 0;
+    try {
+      if (app.project && app.project.activeSequence && app.project.activeSequence.getPlayerPosition) {
+        tPpro = app.project.activeSequence.getPlayerPosition().seconds || 0;
+      }
+    } catch (ePpro) {}
+    for (var p = 0; p < clips.length; p++) {
+      var pc = clips[p];
+      var pdur = (typeof pc.sourceDuration === "number" && pc.sourceDuration > 0) ? pc.sourceDuration : 1;
+      importClipToPremiere(pc.filePath, pc.layerName, pc.sourceIn || 0, pdur, tPpro);
+      tPpro += pdur;
+    }
+    return amvergeJson(true, "Imported " + clips.length + " clip(s)");
+  }
+
+  try {
+    var comp = app.project.activeItem;
+    if (!comp || !(comp instanceof CompItem)) {
+      return amvergeJson(false, "Please open or select a composition first.");
+    }
+
+    var startTime = comp.time || 0;
+    var spanEnd = null;
+    if (data.mode === "span_selected" && comp.selectedLayers && comp.selectedLayers.length > 0) {
+      var minIn = comp.selectedLayers[0].inPoint;
+      var maxOut = comp.selectedLayers[0].outPoint;
+      for (var s = 1; s < comp.selectedLayers.length; s++) {
+        if (comp.selectedLayers[s].inPoint < minIn) minIn = comp.selectedLayers[s].inPoint;
+        if (comp.selectedLayers[s].outPoint > maxOut) maxOut = comp.selectedLayers[s].outPoint;
+      }
+      startTime = minIn;
+      spanEnd = maxOut;
+    }
+
+    app.beginUndoGroup("AMVerge Scene Scout Import");
+    try {
+      var cursor = startTime;
+      for (var i = 0; i < clips.length; i++) {
+        var c = clips[i];
+        var dur = (typeof c.sourceDuration === "number" && c.sourceDuration > 0) ? c.sourceDuration : 1;
+        if (spanEnd !== null && clips.length === 1) {
+          dur = Math.max(0.05, spanEnd - startTime);
+        }
+        importClipToAE(c.filePath, c.layerName, data.autoScale !== false, 0, 0, c.sourceIn || 0, dur, cursor);
+        cursor += dur;
+      }
+    } finally {
+      app.endUndoGroup();
+    }
+    return amvergeJson(true, "Imported " + clips.length + " clip(s)");
+  } catch (err) {
+    return amvergeJson(false, "ExtendScript batch error: " + String(err));
+  }
+}
+
 // Get selected layer info from AE or Premiere Pro
 function _resolveFileFromItem(item, depth) {
   if (!item || depth > 6) return null;

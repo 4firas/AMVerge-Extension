@@ -305,6 +305,19 @@
           <div class="settings-group">
             <div class="settings-row settings-row-inline">
               <div class="settings-label-stack">
+                <span class="settings-label">Scene Scout</span>
+                <span class="settings-sublabel">Search indexed anime libraries by text or flow</span>
+              </div>
+              <div class="settings-control settings-control-end">
+                <button class="button button-small" id="settingsInstallScoutBtn" onclick="ScoutPanel.installPack('scout')">Install</button>
+                <label class="custom-checkbox" title="Show Scene Scout in sidebar" style="margin-left:8px">
+                  <input type="checkbox" id="settingsEnableScout" onchange="ScoutPanel.toggleEnabled(this.checked)">
+                  <span class="checkmark"></span>
+                </label>
+              </div>
+            </div>
+            <div class="settings-row settings-row-inline">
+              <div class="settings-label-stack">
                 <span class="settings-label">Depth Map</span>
                 <span class="settings-sublabel">Generate depth passes from video layers</span>
               </div>

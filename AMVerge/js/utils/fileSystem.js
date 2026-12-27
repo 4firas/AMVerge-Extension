@@ -199,13 +199,14 @@
         startFolder = startFolder || '';
         var psScript = [
           'Add-Type -AssemblyName System.Windows.Forms',
+          '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true',
           '$f = New-Object System.Windows.Forms.OpenFileDialog',
-          '$f.Title = "' + (title || 'Select video').replace(/'/g, "''") + '"',
-          '$f.Filter = "' + filter.replace(/'/g, "''") + '"',
-          startFolder ? '$f.InitialDirectory = "' + startFolder.replace(/'/g, "''") + '"' : '',
+          "$f.Title = '" + (title || 'Select video').replace(/'/g, "''") + "'",
+          "$f.Filter = '" + filter.replace(/'/g, "''") + "'",
+          startFolder ? "$f.InitialDirectory = '" + startFolder.replace(/'/g, "''") + "'" : '',
           '$f.Multiselect = $false',
-          'if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $f.FileName } else { "" }'
-        ].join('; ');
+          'if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { $f.FileName } else { "" }'
+        ].filter(Boolean).join('; ');
         var result = childProcess.execFileSync('powershell.exe', ['-STA', '-NoProfile', '-Command', psScript], {
           encoding: 'utf8',
           timeout: 30000,
@@ -222,11 +223,12 @@
       try {
         var psScript = [
           'Add-Type -AssemblyName System.Windows.Forms',
+          '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true',
           '$f = New-Object System.Windows.Forms.FolderBrowserDialog',
-          '$f.Description = "' + (title || 'Select folder').replace(/'/g, "''") + '"',
-          startFolder ? '$f.SelectedPath = "' + startFolder.replace(/'/g, "''") + '"' : '',
-          'if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $f.SelectedPath } else { "" }'
-        ].join('; ');
+          "$f.Description = '" + (title || 'Select folder').replace(/'/g, "''") + "'",
+          startFolder ? "$f.SelectedPath = '" + startFolder.replace(/'/g, "''") + "'" : '',
+          'if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { $f.SelectedPath } else { "" }'
+        ].filter(Boolean).join('; ');
         var result = childProcess.execFileSync('powershell.exe', ['-STA', '-NoProfile', '-Command', psScript], {
           encoding: 'utf8',
           timeout: 30000,
@@ -236,6 +238,208 @@
       } catch (e) {
         return '';
       }
+    },
+
+    openFileDialog: function (opts) {
+      opts = opts || {};
+      var title = opts.title || 'Select file';
+      var startFolder = opts.startFolder || '';
+      var multiple = !!opts.multiple;
+      var exts = [];
+      if (Array.isArray(opts.extensions) && opts.extensions.length) {
+        exts = opts.extensions.map(function (ext) { return ext.replace(/^\*?\./, ''); });
+      } else if (Array.isArray(opts.filters) && opts.filters.length) {
+        for (var fi = 0; fi < opts.filters.length; fi++) {
+          var fExts = opts.filters[fi].extensions || [];
+          for (var fj = 0; fj < fExts.length; fj++) {
+            var cleanExt = fExts[fj].replace(/^\*?\./, '');
+            if (cleanExt && cleanExt !== '*') exts.push(cleanExt);
+          }
+        }
+      }
+
+      // Prefer Adobe CEP's built-in native dialog (instant, never opens behind AE)
+      if (window.cep && window.cep.fs && window.cep.fs.showOpenDialogEx) {
+        try {
+          var cepRes = window.cep.fs.showOpenDialogEx(
+            multiple,
+            false,
+            title,
+            startFolder,
+            exts.length ? exts : null,
+            '',
+            'Select'
+          );
+          if (cepRes && cepRes.err === 0 && Array.isArray(cepRes.data) && cepRes.data.length) {
+            return multiple ? cepRes.data : cepRes.data[0];
+          }
+          return multiple ? [] : '';
+        } catch (cepErr) {
+          dbg('warn', 'FileSystem', 'cep.fs.showOpenDialogEx failed: ' + cepErr);
+        }
+      }
+
+      var filter = opts.filter || 'All files|*.*';
+      if (exts.length) {
+        var extList = exts.map(function (ext) { return '*.' + ext; }).join(';');
+        filter = 'Supported files|' + extList + '|All files|*.*';
+      }
+      if (!childProcess) return multiple ? [] : '';
+      try {
+        if (this.isWindows()) {
+          var psScript = [
+            'Add-Type -AssemblyName System.Windows.Forms',
+            '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true',
+            '$f = New-Object System.Windows.Forms.OpenFileDialog',
+            "$f.Title = '" + title.replace(/'/g, "''") + "'",
+            "$f.Filter = '" + filter.replace(/'/g, "''") + "'",
+            startFolder ? "$f.InitialDirectory = '" + startFolder.replace(/'/g, "''") + "'" : '',
+            '$f.Multiselect = ' + (multiple ? '$true' : '$false'),
+            'if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { if ($f.Multiselect) { $f.FileNames -join "`n" } else { $f.FileName } } else { "" }'
+          ].filter(Boolean).join('; ');
+          var res = childProcess.execFileSync('powershell.exe', ['-STA', '-NoProfile', '-Command', psScript], {
+            encoding: 'utf8',
+            timeout: 60000,
+            windowsHide: true
+          });
+          var trimmed = (res || '').trim();
+          if (!trimmed) return multiple ? [] : '';
+          return multiple ? trimmed.split(/\r?\n/).filter(Boolean) : trimmed;
+        }
+        if (process.platform === 'darwin') {
+          var script = multiple
+            ? 'set fs to choose file with prompt "' + title.replace(/"/g, '\\"') + '" with multiple selections allowed\nset out to ""\nrepeat with f in fs\nset out to out & (POSIX path of f) & linefeed\nend repeat\nreturn out'
+            : 'POSIX path of (choose file with prompt "' + title.replace(/"/g, '\\"') + '")';
+          var macRes = childProcess.execFileSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 60000 });
+          var macTrim = (macRes || '').trim();
+          if (!macTrim) return multiple ? [] : '';
+          return multiple ? macTrim.split(/\r?\n/).filter(Boolean) : macTrim;
+        }
+      } catch (e) {
+        dbg('warn', 'FileSystem', 'openFileDialog failed: ' + e);
+      }
+      return multiple ? [] : '';
+    },
+
+    openFolderDialog: function (title, startFolder) {
+      // Prefer Adobe CEP's built-in native folder dialog
+      if (window.cep && window.cep.fs && window.cep.fs.showOpenDialogEx) {
+        try {
+          var cepRes = window.cep.fs.showOpenDialogEx(
+            false,
+            true,
+            title || 'Select folder',
+            startFolder || '',
+            null,
+            '',
+            'Select Folder'
+          );
+          if (cepRes && cepRes.err === 0 && Array.isArray(cepRes.data) && cepRes.data.length) {
+            return cepRes.data[0];
+          }
+          return '';
+        } catch (cepErr) {
+          dbg('warn', 'FileSystem', 'cep.fs.showOpenDialogEx (folder) failed: ' + cepErr);
+        }
+      }
+      if (this.isWindows()) {
+        return this.chooseFolder(title, startFolder);
+      }
+      if (process.platform === 'darwin' && childProcess) {
+        try {
+          var res = childProcess.execFileSync('osascript', [
+            '-e', 'POSIX path of (choose folder with prompt "' + (title || 'Select folder').replace(/"/g, '\\"') + '")'
+          ], { encoding: 'utf8', timeout: 60000 });
+          return (res || '').trim();
+        } catch (e) {
+          dbg('warn', 'FileSystem', 'openFolderDialog failed: ' + e);
+        }
+      }
+      return '';
+    },
+
+    saveFileDialog: function (opts) {
+      opts = opts || {};
+      var title = opts.title || 'Save file';
+      var defaultName = opts.defaultName || '';
+      var startFolder = opts.startFolder || '';
+      var filter = opts.filter || 'All files|*.*';
+
+      // Prefer Adobe CEP's built-in native save dialog
+      if (window.cep && window.cep.fs && window.cep.fs.showSaveDialogEx) {
+        try {
+          var saveExts = opts.extensions || (defaultName.indexOf('.scoutdb') !== -1 ? ['scoutdb'] : null);
+          var cepRes = window.cep.fs.showSaveDialogEx(
+            title,
+            startFolder,
+            saveExts,
+            defaultName,
+            '',
+            'Save'
+          );
+          if (cepRes && cepRes.err === 0 && cepRes.data) {
+            return cepRes.data;
+          }
+          return '';
+        } catch (cepErr) {
+          dbg('warn', 'FileSystem', 'cep.fs.showSaveDialogEx failed: ' + cepErr);
+        }
+      }
+      if (!childProcess) return '';
+      try {
+        if (this.isWindows()) {
+          var psScript = [
+            'Add-Type -AssemblyName System.Windows.Forms',
+            '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true',
+            '$f = New-Object System.Windows.Forms.SaveFileDialog',
+            "$f.Title = '" + title.replace(/'/g, "''") + "'",
+            "$f.Filter = '" + filter.replace(/'/g, "''") + "'",
+            defaultName ? "$f.FileName = '" + defaultName.replace(/'/g, "''") + "'" : '',
+            startFolder ? "$f.InitialDirectory = '" + startFolder.replace(/'/g, "''") + "'" : '',
+            'if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { $f.FileName } else { "" }'
+          ].filter(Boolean).join('; ');
+          var res = childProcess.execFileSync('powershell.exe', ['-STA', '-NoProfile', '-Command', psScript], {
+            encoding: 'utf8',
+            timeout: 60000,
+            windowsHide: true
+          });
+          return (res || '').trim();
+        }
+        if (process.platform === 'darwin') {
+          var script = 'POSIX path of (choose file name with prompt "' + title.replace(/"/g, '\\"') + '"' +
+            (defaultName ? ' default name "' + defaultName.replace(/"/g, '\\"') + '"' : '') + ')';
+          var macRes = childProcess.execFileSync('osascript', ['-e', script], { encoding: 'utf8', timeout: 60000 });
+          return (macRes || '').trim();
+        }
+      } catch (e) {
+        dbg('warn', 'FileSystem', 'saveFileDialog failed: ' + e);
+      }
+      return '';
+    },
+
+    revealInExplorer: function (filePath) {
+      if (!childProcess || !filePath) return false;
+      try {
+        if (this.isWindows()) {
+          childProcess.spawn('explorer.exe', ['/select,' + filePath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+          return true;
+        }
+        if (process.platform === 'darwin') {
+          childProcess.spawn('open', ['-R', filePath], { detached: true, stdio: 'ignore' }).unref();
+          return true;
+        }
+      } catch (e) {
+        dbg('warn', 'FileSystem', 'revealInExplorer failed: ' + e);
+      }
+      return false;
+    },
+
+    findFfmpeg: function () {
+      return this.getPortableFfmpeg() || 'ffmpeg';
+    },
+
+    findFfprobe: function () {
+      return this.getPortableFfprobe() || 'ffprobe';
     },
 
     writeFile: function (filePath, content) {
@@ -344,11 +548,31 @@
       return null;
     },
 
+    getSceneScoutDir: function () {
+      var envOverride = (process.env.AMVERGE_SCENE_SCOUT_DIR || '').trim();
+      if (envOverride) return envOverride;
+      var appPaths = this.readAppPaths();
+      if (appPaths && appPaths.scene_scout_dir) {
+        return appPaths.scene_scout_dir;
+      }
+      var path = this.path;
+      var home = this.getHomeDir();
+      if (this.isWindows()) {
+        var appData = process.env.APPDATA || (home ? path.join(home, 'AppData', 'Roaming') : '');
+        return appData ? path.join(appData, 'AMVerge', 'amverge-scene-scout') : '';
+      }
+      if (process.platform === 'darwin') {
+        return home ? path.join(home, 'Library', 'Application Support', 'AMVerge', 'amverge-scene-scout') : '';
+      }
+      return home ? path.join(home, '.local', 'share', 'AMVerge', 'amverge-scene-scout') : '';
+    },
+
     getAppProcessEnv: function () {
       var env = {};
       for (var key in process.env) {
         if (process.env.hasOwnProperty(key)) env[key] = process.env[key];
       }
+      delete env.PYTHONHOME;
       var appPaths = this.readAppPaths();
       if (appPaths) {
         if (!env.AMVERGE_CONFIG_DIR && appPaths.ai_config_dir) {
@@ -356,6 +580,7 @@
         }
         if (!env.HF_HOME && !env.HF_HUB_CACHE && appPaths.hf_home_dir) {
           env.HF_HOME = appPaths.hf_home_dir;
+          delete env.TRANSFORMERS_CACHE;
         }
         if (!env.AMVERGE_SCENE_SCOUT_DIR && appPaths.scene_scout_dir) {
           env.AMVERGE_SCENE_SCOUT_DIR = appPaths.scene_scout_dir;
