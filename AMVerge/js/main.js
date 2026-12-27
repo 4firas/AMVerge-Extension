@@ -297,7 +297,9 @@
         if (window.ConsolePanel) window.ConsolePanel.deactivate();
       }
       if (tab === 'scout') {
-        if (window.ScoutPanel) window.ScoutPanel.onActivate();
+        if (window.ScoutPanel && window.ScoutPanel.onActivate) window.ScoutPanel.onActivate();
+      } else {
+        if (window.ScoutPanel && window.ScoutPanel.onDeactivate) window.ScoutPanel.onDeactivate();
       }
       if (tab === 'tools' || tab === 'settings') {
         if (window.ToolsPanel) window.ToolsPanel.refreshPackStatus();
@@ -1180,9 +1182,13 @@
     },
 
     applyTimestampVisibility: function (visible) {
-      var overlays = document.querySelectorAll('.clip-time');
+      var show = visible !== false;
+      if (document.body && document.body.classList) {
+        document.body.classList.toggle('hide-clip-timestamps', !show);
+      }
+      var overlays = document.querySelectorAll('.clip-time, #page-scout .clip-overlay');
       for (var i = 0; i < overlays.length; i++) {
-        overlays[i].style.display = visible ? '' : 'none';
+        overlays[i].style.display = show ? '' : 'none';
       }
     },
 
@@ -1559,15 +1565,22 @@
     executeFactoryReset: function () {
       this.closeResetConfirmModal();
 
-      // Clear all extension local storage
+      if (window.ScoutHandler && typeof window.ScoutHandler.unloadModel === 'function') {
+        window.ScoutHandler.unloadModel();
+      }
+
       window.StorageManager.removeItem('setup_complete');
       window.StorageManager.removeItem('setup_skipped');
       window.StorageManager.removeItem('workflow_mode');
       window.StorageManager.removeItem('settings');
       window.StorageManager.removeItem('history');
+      if (window.ScoutStore && typeof window.ScoutStore.clear === 'function') {
+        window.ScoutStore.clear();
+      } else {
+        try { localStorage.removeItem('amverge_scout_v1'); } catch (e) {}
+      }
       if (window.ToolsSetup) window.ToolsSetup._resolvedPython = null;
 
-      // Reset App state
       this.settings = {
         pythonPath: '',
         outputDir: '',
@@ -1584,12 +1597,32 @@
         gridPreviewSpeed: 1.0,
         showClipTimestamps: true,
         syncThemeWithApp: false,
-        theme: 'dark'
+        maxCacheGB: 20,
+        depthPassEnabled: false,
+        upscalePassEnabled: false,
+        appFont: '',
+        uiRadius: 8,
+        compactMode: false,
+        theme: 'dark',
+        sceneScoutEnabled: true,
+        scoutComputeDevice: 'auto',
+        scoutIndexingQuality: 'balanced',
+        scoutAutoUpgradeDatabases: true,
+        scoutBackupBeforeUpgrade: true
       };
 
       this.applyAccentColor(this.settings.accentColor, this.settings.backgroundGradient);
       this.applyBackgroundMedia();
       this.applyTimestampVisibility(true);
+      if (window.ToolsPanel && window.ToolsPanel.syncVisibility) {
+        window.ToolsPanel.syncVisibility();
+      }
+      if (window.ScoutPanel && window.ScoutPanel.syncVisibility) {
+        window.ScoutPanel.syncVisibility();
+      }
+      if (window.SettingsPanel && window.SettingsPanel.populate) {
+        window.SettingsPanel.populate(this.settings);
+      }
 
       document.getElementById('app').style.display = 'none';
       if (window.ToolsSetup) {

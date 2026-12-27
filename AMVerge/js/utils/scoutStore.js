@@ -1,7 +1,3 @@
-/**
- * Scene Scout persisted state store
- * Mirrors Desktop AMVerge's useSceneScoutStore (amverge.scenescout.v1)
- */
 (function () {
   var STORAGE_KEY = 'amverge_scout_v1';
 
@@ -15,6 +11,7 @@
     },
     openedDatabase: null,
     selectedDatabases: [],
+    expandedDatabases: [],
     hiddenVideos: [],
     externalPaths: [],
     unloadedPaths: [],
@@ -24,6 +21,65 @@
   };
 
   var _state = null;
+
+  function _log(level, msg) {
+    if (typeof dbg === 'function') {
+      dbg(level, 'ScoutStore', msg);
+    }
+  }
+
+  function _isWin() {
+    if (typeof window !== 'undefined' && window.FileSystem && typeof window.FileSystem.isWindows === 'function') {
+      return window.FileSystem.isWindows();
+    }
+    return typeof process !== 'undefined' && process.platform === 'win32';
+  }
+
+  function _normPath(p) {
+    var s = String(p || '').trim();
+    if (!s) return '';
+    if (_isWin() || /^[a-zA-Z]:[\\/]/.test(s) || /^\\\\/.test(s)) {
+      s = s.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (/^[a-zA-Z]:$/.test(s)) s += '/';
+      return s.toLowerCase();
+    }
+    if (s.charAt(0) === '/') {
+      s = s.replace(/\/+$/, '') || '/';
+    } else if (s.length > 1) {
+      s = s.replace(/\/+$/, '');
+    }
+    return s;
+  }
+
+  function _samePath(a, b) {
+    var na = _normPath(a);
+    var nb = _normPath(b);
+    return !!na && na === nb;
+  }
+
+  function _findPathIndex(arr, target) {
+    if (!arr || !arr.length) return -1;
+    var nt = _normPath(target);
+    if (!nt) return -1;
+    for (var i = 0; i < arr.length; i++) {
+      if (_normPath(arr[i]) === nt) return i;
+    }
+    return -1;
+  }
+
+  function _dedupPaths(arr) {
+    if (!Array.isArray(arr)) return [];
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var item = arr[i];
+      var key = _normPath(item);
+      if (!key || seen[key]) continue;
+      seen[key] = true;
+      out.push(item);
+    }
+    return out;
+  }
 
   function _clone(obj) {
     try { return JSON.parse(JSON.stringify(obj)); } catch (e) { return obj; }
@@ -44,17 +100,27 @@
             base.settings.gridCols = typeof parsed.settings.gridCols === 'number' ? parsed.settings.gridCols : 0;
           }
           if (parsed.openedDatabase) base.openedDatabase = parsed.openedDatabase;
-          if (Array.isArray(parsed.selectedDatabases)) base.selectedDatabases = parsed.selectedDatabases;
-          if (Array.isArray(parsed.hiddenVideos)) base.hiddenVideos = parsed.hiddenVideos;
-          if (Array.isArray(parsed.externalPaths)) base.externalPaths = parsed.externalPaths;
-          if (Array.isArray(parsed.unloadedPaths)) base.unloadedPaths = parsed.unloadedPaths;
-          if (parsed.displayNames && typeof parsed.displayNames === 'object') base.displayNames = parsed.displayNames;
+          if (Array.isArray(parsed.selectedDatabases)) base.selectedDatabases = _dedupPaths(parsed.selectedDatabases);
+          if (Array.isArray(parsed.expandedDatabases)) base.expandedDatabases = _dedupPaths(parsed.expandedDatabases);
+          if (Array.isArray(parsed.hiddenVideos)) base.hiddenVideos = _dedupPaths(parsed.hiddenVideos);
+          if (Array.isArray(parsed.externalPaths)) base.externalPaths = _dedupPaths(parsed.externalPaths);
+          if (Array.isArray(parsed.unloadedPaths)) base.unloadedPaths = _dedupPaths(parsed.unloadedPaths);
+          if (parsed.displayNames && typeof parsed.displayNames === 'object') {
+            var names = {};
+            for (var k in parsed.displayNames) {
+              if (parsed.displayNames.hasOwnProperty(k) && parsed.displayNames[k]) {
+                var nk = _normPath(k);
+                if (nk) names[nk] = parsed.displayNames[k];
+              }
+            }
+            base.displayNames = names;
+          }
           if (typeof parsed.heroDismissed === 'boolean') base.heroDismissed = parsed.heroDismissed;
           if (typeof parsed.panelSplitPct === 'number') base.panelSplitPct = parsed.panelSplitPct;
         }
       }
     } catch (e) {
-      if (window.ConsolePanel && window.ConsolePanel.log) window.ConsolePanel.log('[ScoutStore] load error: ' + e);
+      _log('warn', 'load error: ' + e);
     }
     _state = base;
     return _state;
@@ -65,17 +131,30 @@
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(_state));
     } catch (e) {
-      if (window.ConsolePanel && window.ConsolePanel.log) window.ConsolePanel.log('[ScoutStore] save error: ' + e);
+      _log('warn', 'save error: ' + e);
     }
   }
 
   window.ScoutStore = {
+    normPath: _normPath,
+    samePath: _samePath,
+
     get: function () {
       if (!_state) _load();
       return _state;
     },
 
     save: _save,
+
+    clear: function () {
+      _state = _clone(DEFAULT_STATE);
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch (e) {
+        _log('warn', 'clear error: ' + e);
+      }
+      return _state;
+    },
 
     updateSettings: function (patch) {
       var s = this.get();
@@ -88,22 +167,39 @@
 
     toggleSelectedDatabase: function (dbPath) {
       var s = this.get();
-      var idx = s.selectedDatabases.indexOf(dbPath);
+      var idx = _findPathIndex(s.selectedDatabases, dbPath);
       if (idx === -1) s.selectedDatabases.push(dbPath);
       else s.selectedDatabases.splice(idx, 1);
       _save();
       return idx === -1;
     },
 
+    isSelectedDatabase: function (dbPath) {
+      return _findPathIndex(this.get().selectedDatabases, dbPath) !== -1;
+    },
+
     setSelectedDatabases: function (paths) {
       var s = this.get();
-      s.selectedDatabases = Array.isArray(paths) ? paths.slice() : [];
+      s.selectedDatabases = _dedupPaths(paths);
       _save();
+    },
+
+    toggleExpandedDatabase: function (dbPath) {
+      var s = this.get();
+      var idx = _findPathIndex(s.expandedDatabases, dbPath);
+      if (idx === -1) s.expandedDatabases.push(dbPath);
+      else s.expandedDatabases.splice(idx, 1);
+      _save();
+      return idx === -1;
+    },
+
+    isDatabaseExpanded: function (dbPath) {
+      return _findPathIndex(this.get().expandedDatabases, dbPath) !== -1;
     },
 
     toggleHiddenVideo: function (videoPath) {
       var s = this.get();
-      var idx = s.hiddenVideos.indexOf(videoPath);
+      var idx = _findPathIndex(s.hiddenVideos, videoPath);
       if (idx === -1) s.hiddenVideos.push(videoPath);
       else s.hiddenVideos.splice(idx, 1);
       _save();
@@ -111,36 +207,58 @@
     },
 
     isVideoHidden: function (videoPath) {
-      return this.get().hiddenVideos.indexOf(videoPath) !== -1;
+      return _findPathIndex(this.get().hiddenVideos, videoPath) !== -1;
     },
 
     setDisplayName: function (dbPath, name) {
       var s = this.get();
       var clean = (name || '').trim();
-      if (clean) s.displayNames[dbPath] = clean;
-      else delete s.displayNames[dbPath];
+      var targetNorm = _normPath(dbPath);
+      if (!targetNorm) return;
+      for (var k in s.displayNames) {
+        if (s.displayNames.hasOwnProperty(k) && _samePath(k, dbPath)) {
+          delete s.displayNames[k];
+        }
+      }
+      if (clean) s.displayNames[targetNorm] = clean;
       _save();
     },
 
     getDisplayName: function (db) {
       var s = this.get();
-      return (db && db.path && s.displayNames[db.path]) || (db && db.name) || 'Collection';
+      if (db && db.path) {
+        var norm = _normPath(db.path);
+        if (s.displayNames[norm]) return s.displayNames[norm];
+        if (s.displayNames[db.path]) return s.displayNames[db.path];
+        for (var k in s.displayNames) {
+          if (s.displayNames.hasOwnProperty(k) && _samePath(k, db.path)) {
+            return s.displayNames[k];
+          }
+        }
+      }
+      return (db && db.name) || 'Collection';
     },
 
     addExternalPath: function (dbPath) {
       var s = this.get();
-      if (s.externalPaths.indexOf(dbPath) === -1) s.externalPaths.push(dbPath);
-      var uIdx = s.unloadedPaths.indexOf(dbPath);
+      if (_findPathIndex(s.externalPaths, dbPath) === -1) s.externalPaths.push(dbPath);
+      var uIdx = _findPathIndex(s.unloadedPaths, dbPath);
       if (uIdx !== -1) s.unloadedPaths.splice(uIdx, 1);
       _save();
     },
 
+    isPathUnloaded: function (dbPath) {
+      return _findPathIndex(this.get().unloadedPaths, dbPath) !== -1;
+    },
+
     unloadPath: function (dbPath) {
       var s = this.get();
-      if (s.unloadedPaths.indexOf(dbPath) === -1) s.unloadedPaths.push(dbPath);
-      var selIdx = s.selectedDatabases.indexOf(dbPath);
+      if (_findPathIndex(s.unloadedPaths, dbPath) === -1) s.unloadedPaths.push(dbPath);
+      var selIdx = _findPathIndex(s.selectedDatabases, dbPath);
       if (selIdx !== -1) s.selectedDatabases.splice(selIdx, 1);
-      var extIdx = s.externalPaths.indexOf(dbPath);
+      var expIdx = _findPathIndex(s.expandedDatabases, dbPath);
+      if (expIdx !== -1) s.expandedDatabases.splice(expIdx, 1);
+      var extIdx = _findPathIndex(s.externalPaths, dbPath);
       if (extIdx !== -1) s.externalPaths.splice(extIdx, 1);
       _save();
     },
