@@ -11,7 +11,6 @@
 
   var _databases = [];
   var _videosByDb = {};
-  var _expandedDbs = {};
   var _backfilledDbs = {};
   var _upgradeAttempted = {};
   var _upgradeQueue = [];
@@ -24,9 +23,12 @@
   var _lastClickedIdx = -1;
   var _lastClickedGrid = null;
   var _flowFrom = null;
+  var _flowMotion = null;
+  var _flowMotionSeq = 0;
   var _addFiles = [];
   var _pendingActionAfterDbPrompt = null;
   var _ctxHit = null;
+  var _ctxDbPath = null;
   var _missingHit = null;
   var _renameDbPath = null;
   var _confirmAction = null;
@@ -40,15 +42,55 @@
   var _placeholderTimer = null;
   var _searchSeq = 0;
   var _flowSearchSeq = 0;
+  var _searchHasRun = false;
+  var _autoRerunTimer = null;
   var _indexingDbPath = null;
   var _logoLoading = false;
   var _logoMounted = false;
   var _hoverVideo = null;
   var _hoverTimer = null;
+  var _dbFilterQuery = '';
+  var _motionFilterOpen = false;
+  var _memActionBusy = false;
+  var _standbyInFlight = false;
+  var _daemonState = {
+    running: false,
+    loaded: false,
+    standby: false,
+    loading: false,
+    device: 'auto',
+    backend: null,
+    deviceName: null,
+    decodeBackends: []
+  };
+  var _dragDepth = 0;
+  var _dropTargetDbEl = null;
+  var _pendingDropFiles = null;
 
   var VIDEO_EXTS = {
     mp4: 1, mkv: 1, mov: 1, avi: 1, webm: 1, m4v: 1, mpg: 1, mpeg: 1,
     ts: 1, m2ts: 1, flv: 1, wmv: 1, ogv: 1, '3gp': 1, vob: 1, rmvb: 1, asf: 1, mxf: 1
+  };
+
+  var IMAGE_EXTS = {
+    png: 1, jpg: 1, jpeg: 1, webp: 1, bmp: 1, gif: 1
+  };
+
+  var DB_EXTS = {
+    scoutdb: 1, db: 1, scdb: 1
+  };
+
+  var SUBJECT_ARROWS = {
+    right: '\u2192',
+    'down-right': '\u2198',
+    down: '\u2193',
+    'down-left': '\u2199',
+    left: '\u2190',
+    'up-left': '\u2196',
+    up: '\u2191',
+    'up-right': '\u2197',
+    still: '\u2022',
+    unclear: '?'
   };
 
   var LOGO_COLOR_TO_ACCENT = {
@@ -225,6 +267,379 @@
     return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
   }
 
+  function _getExt(p) {
+    var base = _basename(p);
+    var dot = base.lastIndexOf('.');
+    return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
+  }
+
+  function _subjectArrow(s) {
+    return SUBJECT_ARROWS[s] || '?';
+  }
+
+  function _cameraLabel(c) {
+    var s = String(c || '');
+    if (s.indexOf('pan-') === 0) return 'pan ' + _subjectArrow(s.slice(4));
+    if (s === 'zoom-in') return 'zoom in';
+    if (s === 'zoom-out') return 'zoom out';
+    return s || 'unclear';
+  }
+
+  function _describeMotion(tags) {
+    if (!tags || typeof tags !== 'object') return '';
+    var subj;
+    if (tags.subject === 'still') {
+      subj = 'subject still';
+    } else if (tags.subject === 'unclear') {
+      subj = 'subject unclear';
+    } else {
+      subj = 'moving ' + tags.subject + (tags.speed ? ', ' + tags.speed : '');
+    }
+    return subj + ' \u00b7 camera ' + _cameraLabel(tags.camera);
+  }
+
+  function _scoreConfidence(score, scoreKind) {
+    if (typeof score !== 'number' || isNaN(score)) return null;
+    if (scoreKind === 'image') {
+      if (score >= 0.88) return { label: 'Very High', tier: 'very_high' };
+      if (score >= 0.80) return { label: 'High', tier: 'high' };
+      if (score >= 0.72) return { label: 'Good', tier: 'good' };
+      if (score >= 0.62) return { label: 'Fair', tier: 'fair' };
+      return { label: 'Low', tier: 'low' };
+    }
+    if (scoreKind === 'hybrid') {
+      if (score >= 0.88) return { label: 'Very High', tier: 'very_high' };
+      if (score >= 0.80) return { label: 'High', tier: 'high' };
+      if (score >= 0.70) return { label: 'Good', tier: 'good' };
+      if (score >= 0.57) return { label: 'Fair', tier: 'fair' };
+      return { label: 'Low', tier: 'low' };
+    }
+    if (score >= 0.30) return { label: 'Very High', tier: 'very_high' };
+    if (score >= 0.24) return { label: 'High', tier: 'high' };
+    if (score >= 0.18) return { label: 'Good', tier: 'good' };
+    if (score >= 0.12) return { label: 'Fair', tier: 'fair' };
+    return { label: 'Low', tier: 'low' };
+  }
+
+  function _formatDuration(startSec, endSec) {
+    if (typeof startSec !== 'number' || isNaN(startSec)) return '';
+    if (typeof endSec !== 'number' || isNaN(endSec) || endSec <= startSec) return '';
+    var diff = endSec - startSec;
+    if (diff < 60) return diff.toFixed(1).replace(/\.0$/, '') + 's';
+    return _fmtTime(diff);
+  }
+
+  function _formatBytes(n) {
+    var num = Number(n);
+    if (!isFinite(num) || num <= 0) return '0 B';
+    if (window.FileSystem && typeof window.FileSystem.formatBytes === 'function') {
+      return window.FileSystem.formatBytes(num);
+    }
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var idx = 0;
+    while (num >= 1024 && idx < units.length - 1) {
+      num = num / 1024;
+      idx++;
+    }
+    return (idx >= 2 ? num.toFixed(1).replace(/\.0$/, '') : Math.round(num)) + ' ' + units[idx];
+  }
+
+  function _backendLabel(backend) {
+    var b = String(backend || '').toLowerCase();
+    if (b === 'cuda') return 'CUDA';
+    if (b === 'rocm') return 'ROCm';
+    if (b === 'mps') return 'MPS';
+    if (b === 'xpu') return 'XPU';
+    if (b === 'dml' || b === 'directml') return 'DML';
+    if (b === 'cpu') return 'CPU';
+    return 'AI On';
+  }
+
+  function _backendShort(backend) {
+    var b = String(backend || '').toLowerCase();
+    return b === 'cpu' ? 'CPU' : 'GPU';
+  }
+
+  function _isDaemonBusy() {
+    return !!(_memActionBusy || (window.ScoutHandler && typeof window.ScoutHandler.isBusy === 'function' && window.ScoutHandler.isBusy()));
+  }
+
+  function _updateDaemonState(st) {
+    if (!st || typeof st !== 'object') return;
+    _daemonState = {
+      running: !!st.running,
+      loaded: !!st.loaded,
+      standby: !!st.standby,
+      loading: !!st.loading,
+      device: st.device || _daemonState.device || 'auto',
+      backend: st.backend !== undefined ? st.backend : _daemonState.backend,
+      deviceName: st.deviceName !== undefined ? st.deviceName : _daemonState.deviceName,
+      decodeBackends: Array.isArray(st.decodeBackends) ? st.decodeBackends.slice() : (_daemonState.decodeBackends || [])
+    };
+    _renderDaemonStatus();
+  }
+
+  function _renderDaemonStatus() {
+    var st = _daemonState;
+    var pill = _$('scoutMemPill');
+    var fullEl = _$('scoutMemLblFull');
+    var shortEl = _$('scoutMemLblShort');
+    var popStatus = _$('scoutPopMemStatus');
+    var standbyBtn = _$('scoutPopStandbyBtn');
+    var unloadBtn = _$('scoutPopUnloadBtn');
+
+    var isLoading = !!st.loading;
+    var isStandby = !isLoading && !!(st.running && st.loaded && st.standby);
+    var isActive = !isLoading && !!(st.running && st.loaded && !st.standby);
+    var backend = String(st.backend || '').toLowerCase();
+    var isCpu = backend === 'cpu';
+    var busy = _isDaemonBusy();
+
+    var stateClass = 'is-off';
+    var fullTxt = 'AI Off';
+    var shortTxt = 'Off';
+    var statusCaption = 'AI model unloaded';
+
+    if (isLoading) {
+      stateClass = 'is-loading';
+      fullTxt = 'Loading...';
+      shortTxt = '...';
+      statusCaption = 'Loading AI model...';
+    } else if (isStandby) {
+      stateClass = 'is-standby';
+      fullTxt = 'Standby';
+      shortTxt = 'RAM';
+      statusCaption = 'Standby in RAM (VRAM free)';
+    } else if (isActive) {
+      stateClass = 'is-active';
+      fullTxt = _backendLabel(backend);
+      shortTxt = _backendShort(backend);
+      if (st.deviceName) {
+        statusCaption = 'Active: ' + st.deviceName + (backend ? ' (' + _backendLabel(backend) + ')' : '');
+      } else {
+        statusCaption = 'Active (' + _backendLabel(backend) + ')';
+      }
+    }
+
+    if (pill) {
+      pill.classList.remove('is-off', 'is-loading', 'is-standby', 'is-active');
+      pill.classList.add(stateClass);
+      var tipParts = [];
+      if (st.deviceName) {
+        tipParts.push(st.deviceName + (backend ? ' (' + _backendLabel(backend) + ')' : ''));
+      } else if (backend) {
+        tipParts.push(_backendLabel(backend));
+      }
+      if (st.decodeBackends && st.decodeBackends.length) {
+        tipParts.push('decode: ' + st.decodeBackends.join(', '));
+      }
+      if (isLoading) {
+        tipParts.push('Loading AI model...');
+      } else if (isActive) {
+        tipParts.push(isCpu ? 'Active on CPU - Click to unload' : 'Active in VRAM - Click to unload');
+      } else if (isStandby) {
+        tipParts.push('In RAM standby (VRAM free) - Click to unload');
+      } else {
+        tipParts.push('AI model unloaded - Click for settings');
+      }
+      pill.title = tipParts.join(' \u00b7 ');
+    }
+    if (fullEl) fullEl.textContent = fullTxt;
+    if (shortEl) shortEl.textContent = shortTxt;
+    if (popStatus) {
+      popStatus.textContent = statusCaption;
+      popStatus.title = statusCaption;
+    }
+    if (standbyBtn) {
+      standbyBtn.disabled = busy || !isActive || isCpu;
+      standbyBtn.textContent = _memActionBusy ? 'Working...' : 'Standby';
+    }
+    if (unloadBtn) {
+      unloadBtn.disabled = busy || (!isActive && !isStandby);
+      unloadBtn.textContent = _memActionBusy ? 'Working...' : 'Unload';
+    }
+  }
+
+  function _formatUpgradeSuccessToast(res) {
+    var msg = 'Database upgraded to v4.';
+    if (res && res.backupPath) {
+      msg += ' Backup saved: ' + _basename(res.backupPath);
+    }
+    return msg;
+  }
+
+  function _isInsideRoot(dbPath) {
+    if (!dbPath || !window.ScoutHandler || typeof window.ScoutHandler.getRoot !== 'function') return false;
+    var root = window.ScoutHandler.getRoot();
+    if (!root) return false;
+    var nr = _normPath(root);
+    var np = _normPath(dbPath);
+    return !!nr && np.indexOf(nr + '/') === 0;
+  }
+
+  function _mountMotionFilterBar() {
+    var bar = _$('scoutMotionFilterBar');
+    if (!bar) return;
+    if (_mode === 'flow') {
+      var flowTop = _$('scoutFlowTop');
+      var playerWrap = _$('scoutFlowPlayerWrap');
+      if (flowTop && playerWrap && bar.parentNode !== flowTop) {
+        flowTop.insertBefore(bar, playerWrap);
+      }
+    } else {
+      var searchView = _$('scoutSearchView');
+      var refBar = _$('scoutRefImgBar');
+      if (searchView && refBar && bar.parentNode !== searchView) {
+        searchView.insertBefore(bar, refBar);
+      }
+    }
+  }
+
+  function _syncMotionFilterUI() {
+    var store = window.ScoutStore.get();
+    var subjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
+    var incUnclear = !!(store.settings && store.settings.includeUnclear);
+    var hasFilter = subjects.length > 0;
+
+    var bar = _$('scoutMotionFilterBar');
+    if (bar) {
+      _mountMotionFilterBar();
+      bar.style.display = _motionFilterOpen ? 'flex' : 'none';
+      var chips = bar.querySelectorAll('.scout-motion-chip');
+      for (var i = 0; i < chips.length; i++) {
+        var subj = chips[i].getAttribute('data-subject');
+        chips[i].classList.toggle('active', subjects.indexOf(subj) !== -1);
+      }
+    }
+    var incChk = _$('scoutIncludeUnclearChk');
+    if (incChk) incChk.checked = incUnclear;
+    var clrBtn = _$('scoutMotionClearBtn');
+    if (clrBtn) clrBtn.disabled = !hasFilter && !incUnclear;
+
+    var btnIds = ['scoutMotionFilterBtn', 'scoutFlowMotionFilterBtn'];
+    for (var b = 0; b < btnIds.length; b++) {
+      var btn = _$(btnIds[b]);
+      if (!btn) continue;
+      btn.classList.toggle('is-open', _motionFilterOpen);
+      btn.classList.toggle('has-filter', hasFilter);
+      btn.setAttribute('aria-expanded', _motionFilterOpen ? 'true' : 'false');
+    }
+  }
+
+  function _renderFlowMotionBar(loading) {
+    var bar = _$('scoutFlowMotionBar');
+    var txt = _$('scoutFlowMotionText');
+    var btn = _$('scoutMatchMotionBtn');
+    if (!bar || !txt || !btn) return;
+    if (!_flowFrom || !_flowFrom.path) {
+      bar.style.display = 'none';
+      bar.title = '';
+      txt.textContent = '';
+      btn.style.display = 'none';
+      return;
+    }
+    if (loading && !_flowMotion) {
+      bar.style.display = 'flex';
+      bar.title = '';
+      txt.textContent = 'Reading clip motion...';
+      btn.style.display = 'none';
+      return;
+    }
+    if (!_flowMotion || !_flowMotion.end) {
+      bar.style.display = 'none';
+      bar.title = '';
+      txt.textContent = '';
+      btn.style.display = 'none';
+      return;
+    }
+    var end = _flowMotion.end;
+    var parts = [];
+    var subjStr = _subjectArrow(end.subject);
+    if (end.subject === 'still') subjStr += ' still';
+    else if (end.subject === 'unclear') subjStr += ' unclear';
+    else if (end.speed) subjStr += ' ' + end.speed;
+    parts.push(subjStr);
+    if (end.camera && end.camera !== 'unclear') {
+      parts.push(_cameraLabel(end.camera));
+    }
+    txt.textContent = 'Ends: ' + parts.join(' \u00b7 ');
+    var tips = [];
+    if (_flowMotion.start) tips.push('Starts: ' + _describeMotion(_flowMotion.start));
+    tips.push('Ends: ' + _describeMotion(end));
+    bar.title = tips.join('\n');
+    bar.style.display = 'flex';
+    btn.style.display = (end.subject && end.subject !== 'unclear') ? '' : 'none';
+  }
+
+  function _scheduleAutoRerun(delayMs) {
+    if (_autoRerunTimer) {
+      clearTimeout(_autoRerunTimer);
+      _autoRerunTimer = null;
+    }
+    var store = window.ScoutStore.get();
+    if (!store.heroDismissed) return;
+    var shouldSearch = false;
+    var shouldFlow = false;
+    if (_mode === 'flow') {
+      shouldFlow = !!(_flowFrom && _flowFrom.path);
+    } else {
+      var inp = _$('scoutSearchInput');
+      var hasQuery = !!(inp && inp.value.trim()) || !!_queryImagePath;
+      shouldSearch = _searchHasRun && hasQuery;
+    }
+    if (!shouldSearch && !shouldFlow) return;
+    _autoRerunTimer = setTimeout(function () {
+      _autoRerunTimer = null;
+      if (_mode === 'flow') {
+        if (_flowFrom && _flowFrom.path) window.ScoutPanel.runFlowSearch();
+      } else {
+        var sInp = _$('scoutSearchInput');
+        if (_searchHasRun && ((sInp && sInp.value.trim()) || _queryImagePath)) {
+          window.ScoutPanel.runSearch();
+        }
+      }
+    }, delayMs || 0);
+  }
+
+  function _buildHitTitle(h) {
+    var lines = [];
+    if (h.videoPath) lines.push(_basename(h.videoPath));
+    var sSec = _hitStartSec(h);
+    var eSec = _hitEndSec(h);
+    var dur = _formatDuration(sSec, eSec);
+    lines.push(_fmtTime(sSec) + ' - ' + _fmtTime(eSec) + (dur ? ' (' + dur + ')' : ''));
+    if (typeof h.score === 'number' && !isNaN(h.score)) {
+      var pct = Math.round(h.score * 100);
+      var conf = _scoreConfidence(h.score, h.scoreKind);
+      var line = pct + '%' + (conf ? ' (' + conf.label + ')' : '');
+      if (h.scoreKind === 'hybrid' && typeof h.textScore === 'number' && typeof h.imageScore === 'number') {
+        line += ' [T:' + Math.round(h.textScore * 100) + '% I:' + Math.round(h.imageScore * 100) + '%]';
+      }
+      lines.push(line);
+    }
+    if (h.motion && typeof h.motion === 'object') {
+      if (h.motion.start) lines.push('Starts: ' + _describeMotion(h.motion.start));
+      if (h.motion.end) lines.push('Ends: ' + _describeMotion(h.motion.end));
+    }
+    return lines.join('\n');
+  }
+
+  function _buildHitMotionBadge(h) {
+    if (!h || !h.motion || !h.motion.start) return '';
+    var start = h.motion.start;
+    if (!start.subject || start.subject === 'unclear') return '';
+    var badge = _subjectArrow(start.subject);
+    var cam = String(start.camera || '');
+    if (cam.indexOf('pan-') === 0) {
+      badge += ' pan ' + _subjectArrow(cam.slice(4));
+    } else if (cam === 'zoom-in') {
+      badge += ' zoom+';
+    } else if (cam === 'zoom-out') {
+      badge += ' zoom-';
+    }
+    return badge;
+  }
+
   function _hitId(hit) {
     return 'scout_' + (hit.database || '') + '_' + (hit.videoPath || '') + '_' + (hit.sceneIndex || 0) + '_' + (hit.startMs || 0);
   }
@@ -370,7 +785,18 @@
     var custom = _$('scoutTopKCustom');
     if (custom) custom.value = topK;
     var hideChk = _$('scoutHideSimilarChk');
-    if (hideChk) hideChk.checked = store.settings.hideSimilarScenes !== false;
+    var hideSimilar = store.settings.hideSimilarScenes !== false;
+    if (hideChk) hideChk.checked = hideSimilar;
+    var dedupWrap = _$('scoutDedupWrap');
+    var dedupSlider = _$('scoutDedupSlider');
+    var dedupVal = _$('scoutDedupVal');
+    var simThresh = (typeof store.settings.similarThreshold === 'number' && !isNaN(store.settings.similarThreshold))
+      ? store.settings.similarThreshold
+      : 0.90;
+    simThresh = Math.max(0.75, Math.min(0.98, simThresh));
+    if (dedupWrap) dedupWrap.style.display = hideSimilar ? 'flex' : 'none';
+    if (dedupSlider) dedupSlider.value = simThresh.toFixed(2);
+    if (dedupVal) dedupVal.textContent = Math.round(simThresh * 100) + '%';
     var edgeChk = _$('scoutSkipEdgesChk');
     if (edgeChk) edgeChk.checked = !!store.settings.skipEpisodeEdges;
     var qSel = _$('scoutQualitySelect');
@@ -382,10 +808,32 @@
     }
     var dSel = _$('scoutDeviceSelect');
     if (dSel) {
-      dSel.value = _getDevice();
-      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
-        window.CustomSelect.syncLabel(dSel);
+      _setDeviceSelectValue(dSel, _getDevice());
+    }
+    _renderDaemonStatus();
+    _syncMotionFilterUI();
+  }
+
+  function _setDeviceSelectValue(sel, val) {
+    if (!sel) return;
+    var target = val || 'auto';
+    var found = false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === target) {
+        found = true;
+        break;
       }
+    }
+    if (!found && target) {
+      var opt = document.createElement('option');
+      opt.value = target;
+      opt.textContent = target;
+      opt.setAttribute('data-scout-placeholder', '1');
+      sel.appendChild(opt);
+    }
+    sel.value = target;
+    if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
+      window.CustomSelect.syncLabel(sel);
     }
   }
 
@@ -416,8 +864,11 @@
         return;
       }
       var devices = (res && res.devices) || [];
+      if (window.SettingsPanel && typeof window.SettingsPanel.populateScoutDevices === 'function') {
+        window.SettingsPanel.populateScoutDevices(devices);
+      }
       var sel = _$('scoutDeviceSelect');
-      if (!sel || !devices.length) return;
+      if (!sel) return;
       var cur = _getDevice();
       while (sel.options.length > 3) sel.remove(3);
       for (var i = 0; i < devices.length; i++) {
@@ -429,10 +880,7 @@
         opt.textContent = d.label || ((d.name || val) + (d.backend ? ' (' + d.backend + ')' : ''));
         sel.appendChild(opt);
       }
-      sel.value = cur;
-      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
-        window.CustomSelect.syncLabel(sel);
-      }
+      _setDeviceSelectValue(sel, cur);
     });
   }
 
@@ -440,15 +888,44 @@
     var list = _$('scoutDbList');
     if (!list) return;
     var store = window.ScoutStore.get();
-    var visible = [];
+    var visibleAll = [];
     for (var k = 0; k < _databases.length; k++) {
       if (!_hasPath(store.unloadedPaths, _databases[k].path)) {
-        visible.push(_databases[k]);
+        visibleAll.push(_databases[k]);
+      }
+    }
+
+    var filterWrap = _$('scoutDbFilterWrap');
+    var filterClr = _$('scoutDbFilterClear');
+    var filterQ = String(_dbFilterQuery || '').toLowerCase().trim();
+    if (filterWrap) {
+      filterWrap.style.display = (visibleAll.length >= 4 || !!filterQ) ? '' : 'none';
+    }
+    if (filterClr) {
+      filterClr.style.display = filterQ ? 'inline-flex' : 'none';
+    }
+
+    if (!visibleAll.length) {
+      list.innerHTML = '<div class="scout-empty-hint">No collections yet.<br>Click + to create one.</div>';
+      return;
+    }
+
+    var visible = [];
+    for (var f = 0; f < visibleAll.length; f++) {
+      if (!filterQ) {
+        visible.push(visibleAll[f]);
+      } else {
+        var fName = window.ScoutStore.getDisplayName(visibleAll[f]).toLowerCase();
+        var rawN = String(visibleAll[f].name || '').toLowerCase();
+        var baseN = _basename(visibleAll[f].path).toLowerCase();
+        if (fName.indexOf(filterQ) !== -1 || rawN.indexOf(filterQ) !== -1 || baseN.indexOf(filterQ) !== -1) {
+          visible.push(visibleAll[f]);
+        }
       }
     }
 
     if (!visible.length) {
-      list.innerHTML = '<div class="scout-empty-hint">No collections yet.<br>Click + to create one.</div>';
+      list.innerHTML = '<div class="scout-empty-hint">No collections match filter.</div>';
       return;
     }
 
@@ -457,32 +934,35 @@
       var db = visible[i];
       var dbKey = _normPath(db.path);
       var isSel = _hasPath(store.selectedDatabases, db.path);
-      var isExp = !!_expandedDbs[dbKey];
+      var isExp = window.ScoutStore && typeof window.ScoutStore.isDatabaseExpanded === 'function'
+        ? window.ScoutStore.isDatabaseExpanded(db.path)
+        : false;
       var name = window.ScoutStore.getDisplayName(db);
       var needsUpgrade = db.schemaStatus === 'needs_upgrade';
       var unsupported = db.schemaStatus === 'unsupported_newer';
       var pEsc = _esc(db.path);
       var nameEsc = _esc(name);
-      var rawNameEsc = _esc(db.name || name);
       var vidCount = _esc(String(Number(db.videoCount) || 0));
       var scnCount = _esc(String(Number(db.sceneCount) || 0));
+      var sizePart = (typeof db.sizeBytes === 'number' && db.sizeBytes > 0)
+        ? (' &middot; ' + _esc(_formatBytes(db.sizeBytes)))
+        : '';
 
-      html += '<div class="scout-db-item' + (isSel ? ' selected' : '') + (isExp ? ' expanded' : '') + '">';
+      html += '<div class="scout-db-item' + (isSel ? ' selected' : '') + (isExp ? ' expanded' : '') + '" data-db-path="' + pEsc + '" data-db-ready="' + (_isDbReady(db) ? '1' : '0') + '">';
       html += '  <div class="scout-db-row">';
       html += '    <label class="custom-checkbox"><input type="checkbox"' + (isSel ? ' checked' : '') + (needsUpgrade || unsupported ? ' disabled' : '') + ' data-action="toggle-db" data-path="' + pEsc + '" aria-label="Select ' + nameEsc + '"><span class="checkmark"></span></label>';
       html += '    <button type="button" class="scout-db-expand-btn" title="' + nameEsc + '" aria-expanded="' + (isExp ? 'true' : 'false') + '" data-action="expand-db" data-path="' + pEsc + '">';
       html += '      <svg class="icon scout-db-caret"><use href="#icon-chevron-right"/></svg>';
       html += '      <span class="scout-db-name">' + nameEsc + '</span>';
       html += '    </button>';
-      html += '    <button type="button" class="scout-icon-btn" title="Rename collection" aria-label="Rename ' + nameEsc + '" data-action="rename-db" data-path="' + pEsc + '"><svg class="icon"><use href="#icon-scout-pencil"/></svg></button>';
-      html += '    <button type="button" class="scout-icon-btn" title="Delete collection" aria-label="Delete ' + nameEsc + '" data-action="delete-db" data-path="' + pEsc + '" data-name="' + rawNameEsc + '"><svg class="icon"><use href="#icon-x"/></svg></button>';
+      html += '    <button type="button" class="scout-icon-btn scout-db-more-btn" title="Collection actions" aria-label="Actions for ' + nameEsc + '" data-action="db-menu" data-path="' + pEsc + '"><svg class="icon"><use href="#icon-scout-dots"/></svg></button>';
       html += '  </div>';
       html += '  <div class="scout-db-meta">';
-      html += '    <span>' + vidCount + ' vids &middot; ' + scnCount + ' scenes</span>';
+      html += '    <span class="scout-db-meta-counts">' + vidCount + ' vids &middot; ' + scnCount + ' scenes' + sizePart + '</span>';
       if (needsUpgrade) {
-        html += '    <button type="button" class="scout-db-badge-warn" data-action="upgrade-db" data-path="' + pEsc + '">Upgrade</button>';
+        html += '    <button type="button" class="scout-db-badge-warn" data-action="upgrade-db" data-path="' + pEsc + '">v' + _esc(String(db.schemaVersion || 3)) + ' Upgrade</button>';
       } else if (unsupported) {
-        html += '    <span class="scout-db-badge-warn">Newer DB</span>';
+        html += '    <span class="scout-db-badge-warn">v' + _esc(String(db.schemaVersion || 5)) + ' Newer DB</span>';
       }
       html += '  </div>';
 
@@ -500,10 +980,13 @@
             var vpEsc = _esc(v.filepath);
             var vnEsc = _esc(v.name || _basename(v.filepath));
             var vidIdEsc = _esc(String(v.id));
+            var countTxt = v.status === 'indexing' ? '...' : String(Number(v.sceneCount) || 0);
             var eyeIcon = hidden ? '#icon-scout-eye-slash' : '#icon-scout-eye';
             var eyeTitle = hidden ? 'Show in search' : 'Hide from search';
             html += '    <div class="scout-video-row' + (hidden ? ' hidden-video' : '') + '">';
             html += '      <span class="scout-video-name" title="' + vpEsc + '">' + vnEsc + '</span>';
+            html += '      <span class="scout-video-count" title="' + _esc(countTxt + ' scenes') + '">' + _esc(countTxt) + '</span>';
+            html += '      <button type="button" class="scout-icon-btn" title="Reveal source file" aria-label="Reveal ' + vnEsc + '" data-action="reveal-video" data-path="' + vpEsc + '"><svg class="icon"><use href="#icon-folder-open"/></svg></button>';
             html += '      <button type="button" class="scout-icon-btn" title="' + eyeTitle + '" aria-label="' + eyeTitle + ' ' + vnEsc + '" data-action="hide-video" data-path="' + vpEsc + '"><svg class="icon"><use href="' + eyeIcon + '"/></svg></button>';
             html += '      <button type="button" class="scout-icon-btn" title="Remove video" aria-label="Remove ' + vnEsc + '" data-action="delete-video" data-path="' + pEsc + '" data-vid-id="' + vidIdEsc + '"><svg class="icon"><use href="#icon-x"/></svg></button>';
             html += '    </div>';
@@ -621,22 +1104,26 @@
     }
     var timeLbl = _fmtTime(_hitStartSec(h)) + ' - ' + _fmtTime(_hitEndSec(h));
     var showTime = !(window.App && window.App.settings && window.App.settings.showClipTimestamps === false);
+    var titleEsc = _esc(_buildHitTitle(h));
+    var motionBadge = _buildHitMotionBadge(h);
 
-    var html = '<div class="clip-wrapper' + (sel ? ' selected' : '') + '" tabindex="0" data-hit-idx="' + i + '" data-grid="' + safeGrid + '"';
+    var html = '<div class="clip-wrapper' + (sel ? ' selected' : '') + '" tabindex="0" data-hit-idx="' + i + '" data-grid="' + safeGrid + '" title="' + titleEsc + '"';
     html += ' onclick="ScoutPanel.onHitClick(event, ' + i + ', \'' + safeGrid + '\')"';
+    html += ' ondblclick="ScoutPanel.onHitDblClick(event, ' + i + ', \'' + safeGrid + '\')"';
     html += ' onkeydown="ScoutPanel.onHitKeyDown(event, ' + i + ', \'' + safeGrid + '\')"';
     html += ' onmouseenter="ScoutPanel.onHitEnter(this, ' + i + ', \'' + safeGrid + '\')"';
     html += ' onmouseleave="ScoutPanel.onHitLeave()"';
     html += ' oncontextmenu="ScoutPanel.onHitContext(event, ' + i + ', \'' + safeGrid + '\')">';
     if (thumb) {
-      html += '  <img class="clip-thumb" src="' + thumb + '" loading="lazy" alt="">';
+      html += '  <img class="clip-thumb" src="' + thumb + '" loading="lazy" alt="" draggable="false">';
     } else {
       html += '  <div class="scout-thumb-placeholder" data-fallback-idx="' + i + '"><svg class="icon"><use href="#icon-video"/></svg></div>';
     }
     if (scoreHtml) html += '  <span class="scout-hit-score">' + scoreHtml + '</span>';
+    if (motionBadge) html += '  <span class="scout-hit-motion">' + _esc(motionBadge) + '</span>';
     html += '  <div class="clip-overlay"' + (showTime ? '' : ' style="display:none"') + '><span class="clip-time">' + _esc(timeLbl) + '</span></div>';
     html += '  <div class="clip-selection"></div>';
-    html += '  <button type="button" class="scout-hit-import-btn" onclick="event.stopPropagation();ScoutPanel.importSingleHit(' + i + ', \'' + safeGrid + '\')">Import</button>';
+    html += '  <button type="button" class="scout-hit-import-btn" onclick="event.stopPropagation();ScoutPanel.importSingleHit(' + i + ', \'' + safeGrid + '\')" ondblclick="event.stopPropagation()">Import</button>';
     html += '</div>';
     return html;
   }
@@ -666,6 +1153,7 @@
             img.className = 'clip-thumb';
             img.src = safe;
             img.alt = '';
+            img.draggable = false;
             ph.parentNode.replaceChild(img, ph);
           }
         });
@@ -1079,6 +1567,34 @@
     }
   }
 
+  function _hasOpenModal() {
+    var ids = [
+      'scoutConfirmModal',
+      'scoutMissingFileModal',
+      'scoutRenameDbModal',
+      'scoutDbPromptModal',
+      'scoutAddEpisodesModal',
+      'scoutCreateDbModal'
+    ];
+    for (var i = 0; i < ids.length; i++) {
+      var el = _$(ids[i]);
+      if (el && el.style.display !== 'none') return true;
+    }
+    return false;
+  }
+
+  function _isExternalFileDrag(e) {
+    var dt = e && e.dataTransfer;
+    if (!dt) return false;
+    if (dt.files && dt.files.length > 0) return true;
+    if (dt.types && dt.types.length) {
+      for (var i = 0; i < dt.types.length; i++) {
+        if (dt.types[i] === 'Files' || dt.types[i] === 'text/uri-list') return true;
+      }
+    }
+    return false;
+  }
+
   function _closeTopOpenModal() {
     var modalClosers = [
       ['scoutConfirmModal', 'closeConfirmModal'],
@@ -1136,6 +1652,223 @@
     }
   }
 
+  function _decodeFileUri(uri) {
+    var clean = String(uri || '').trim();
+    if (!clean || clean.charAt(0) === '#') return '';
+    if (clean.indexOf('file://') !== 0) return '';
+    var rest = clean.slice(7);
+    if (rest.indexOf('localhost/') === 0) rest = rest.slice(9);
+    try {
+      rest = decodeURIComponent(rest);
+    } catch (e) {}
+    if (/^\/[A-Za-z]:\//.test(rest)) {
+      rest = rest.slice(1).replace(/\//g, '\\');
+    }
+    return rest;
+  }
+
+  function _extractDroppedPaths(dt) {
+    var paths = [];
+    var seen = {};
+    var imageBlob = null;
+    if (!dt) return { paths: paths, imageBlob: null };
+
+    if (dt.files && dt.files.length) {
+      for (var i = 0; i < dt.files.length; i++) {
+        var f = dt.files[i];
+        if (!f) continue;
+        if (f.path) {
+          var nk = _normPath(f.path);
+          if (nk && !seen[nk]) {
+            seen[nk] = true;
+            paths.push(f.path);
+          }
+        } else if (!imageBlob && f.type && f.type.indexOf('image/') === 0) {
+          imageBlob = f;
+        }
+      }
+    }
+
+    if (!paths.length && typeof dt.getData === 'function') {
+      var rawUri = '';
+      try { rawUri = dt.getData('text/uri-list') || ''; } catch (e1) {}
+      if (!rawUri) {
+        try { rawUri = dt.getData('text/plain') || ''; } catch (e2) {}
+      }
+      if (rawUri) {
+        var lines = rawUri.split(/\r?\n/);
+        for (var j = 0; j < lines.length; j++) {
+          var decoded = _decodeFileUri(lines[j]);
+          if (decoded) {
+            var dk = _normPath(decoded);
+            if (dk && !seen[dk]) {
+              seen[dk] = true;
+              paths.push(decoded);
+            }
+          }
+        }
+      }
+    }
+
+    return { paths: paths, imageBlob: imageBlob };
+  }
+
+  function _findDropDbRow(target) {
+    var el = target;
+    while (el && el !== document.body) {
+      if (el.classList && el.classList.contains('scout-db-item') && el.getAttribute('data-db-path') && el.getAttribute('data-db-ready') === '1') {
+        return el;
+      }
+      el = el.parentNode;
+    }
+    return null;
+  }
+
+  function _clearDragFeedback() {
+    if (_dropTargetDbEl) {
+      _dropTargetDbEl.classList.remove('is-drop-target');
+      _dropTargetDbEl = null;
+    }
+    var overlay = _$('scoutDropOverlay');
+    if (overlay) overlay.style.display = 'none';
+  }
+
+  function _detectDragHint(e) {
+    var dt = e && e.dataTransfer;
+    var hasDb = false;
+    var hasImg = false;
+    if (dt && dt.files && dt.files.length) {
+      for (var i = 0; i < dt.files.length; i++) {
+        var f = dt.files[i];
+        var ext = f && f.name ? _getExt(f.name) : '';
+        if (DB_EXTS[ext]) hasDb = true;
+        else if (IMAGE_EXTS[ext] || (f && f.type && f.type.indexOf('image/') === 0)) hasImg = true;
+      }
+    } else if (dt && dt.items && dt.items.length) {
+      for (var j = 0; j < dt.items.length; j++) {
+        var it = dt.items[j];
+        if (it && it.type && it.type.indexOf('image/') === 0) hasImg = true;
+      }
+    }
+    if (hasDb) return 'Drop .scoutdb to open';
+    var store = window.ScoutStore.get();
+    if (hasImg && (!store.heroDismissed || _mode === 'search')) return 'Drop image to search';
+    if (store.heroDismissed && _mode === 'flow') return 'Drop clip to match';
+    return 'Drop videos to index';
+  }
+
+  function _updateDragFeedback(e) {
+    var row = _findDropDbRow(e && e.target);
+    if (_dropTargetDbEl && _dropTargetDbEl !== row) {
+      _dropTargetDbEl.classList.remove('is-drop-target');
+      _dropTargetDbEl = null;
+    }
+    var overlay = _$('scoutDropOverlay');
+    var pill = _$('scoutDropPill');
+    if (row) {
+      _dropTargetDbEl = row;
+      row.classList.add('is-drop-target');
+      if (overlay) overlay.style.display = 'none';
+      return;
+    }
+    if (pill) pill.textContent = _detectDragHint(e);
+    if (overlay) overlay.style.display = 'flex';
+  }
+
+  function _handleDrop(e, targetRow) {
+    var extracted = _extractDroppedPaths(e && e.dataTransfer);
+    var paths = extracted.paths;
+    if (!paths.length && extracted.imageBlob) {
+      window.ScoutPanel._attachPastedImage(extracted.imageBlob);
+      return;
+    }
+    if (!paths.length) return;
+
+    var dbPaths = [];
+    var imgPaths = [];
+    var videoFiles = [];
+    var fsMod = window.FileSystem && window.FileSystem.fs;
+
+    for (var i = 0; i < paths.length; i++) {
+      var p = paths[i];
+      var isDir = false;
+      if (fsMod && typeof fsMod.statSync === 'function') {
+        try {
+          isDir = fsMod.statSync(p).isDirectory();
+        } catch (errStat) {}
+      }
+      if (isDir) {
+        _scanVideoFolder(p, 0, videoFiles);
+        continue;
+      }
+      var ext = _getExt(p);
+      if (DB_EXTS[ext]) dbPaths.push(p);
+      else if (IMAGE_EXTS[ext]) imgPaths.push(p);
+      else if (VIDEO_EXTS[ext]) videoFiles.push(p);
+    }
+
+    if (dbPaths.length > 0) {
+      window.ScoutPanel.openExistingDbPath(dbPaths[0]);
+      return;
+    }
+
+    if (targetRow) {
+      var targetDb = targetRow.getAttribute('data-db-path');
+      if (videoFiles.length > 0) {
+        window.ScoutPanel.openAddEpisodesModal(targetDb, videoFiles);
+      } else {
+        _toast('Drop video files or folders onto a collection to index.', 'info');
+      }
+      return;
+    }
+
+    var store = window.ScoutStore.get();
+    if (imgPaths.length > 0 && (!store.heroDismissed || _mode === 'search')) {
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
+      _queryImagePath = imgPaths[0];
+      _queryImageIsTemp = false;
+      if (!store.heroDismissed) {
+        window.ScoutStore.setHeroDismissed(true);
+        _syncHeroState();
+      }
+      window.ScoutPanel.setMode('search');
+      window.ScoutPanel._syncRefImgUI();
+      _toast('Reference image attached.', 'info');
+      return;
+    }
+
+    if (store.heroDismissed && _mode === 'flow' && videoFiles.length === 1) {
+      window.ScoutPanel.setFlowClip({ path: videoFiles[0], startMs: null, endMs: null });
+      return;
+    }
+
+    if (videoFiles.length > 0) {
+      var ready = _getReadyVisibleDbs();
+      if (ready.length > 0) {
+        var preferredDb = ready[0].path;
+        for (var s = 0; s < store.selectedDatabases.length; s++) {
+          for (var r = 0; r < ready.length; r++) {
+            if (_samePath(ready[r].path, store.selectedDatabases[s])) {
+              preferredDb = ready[r].path;
+              break;
+            }
+          }
+          if (preferredDb !== ready[0].path) break;
+        }
+        window.ScoutPanel.openAddEpisodesModal(preferredDb, videoFiles);
+      } else {
+        _pendingDropFiles = videoFiles.slice();
+        _toast('Create a collection to index ' + videoFiles.length + ' dropped video(s).', 'info');
+        window.ScoutPanel.openCreateModal();
+      }
+      return;
+    }
+
+    _toast('Unsupported dropped file type.', 'info');
+  }
+
   window.ScoutPanel = {
     init: function () {
       if (_initialized) return;
@@ -1148,6 +1881,15 @@
       _bindModalDismiss();
       if (window.CustomSelect && typeof window.CustomSelect.enhanceAll === 'function') {
         window.CustomSelect.enhanceAll();
+      }
+
+      if (window.ScoutHandler && typeof window.ScoutHandler.onDaemonStateChange === 'function') {
+        window.ScoutHandler.onDaemonStateChange(function (st) {
+          _updateDaemonState(st);
+        });
+      }
+      if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
+        _updateDaemonState(window.ScoutHandler.getDaemonState());
       }
 
       var sb = _$('scoutSidebar');
@@ -1170,16 +1912,65 @@
           var act = el.getAttribute('data-action');
           var p = el.getAttribute('data-path');
           if (act === 'expand-db') window.ScoutPanel.toggleDbExpand(p);
-          else if (act === 'rename-db') window.ScoutPanel.renameDb(p);
-          else if (act === 'delete-db') window.ScoutPanel.deleteDb(p, el.getAttribute('data-name') || _basename(p));
-          else if (act === 'upgrade-db') window.ScoutPanel.upgradeDb(p);
-          else if (act === 'hide-video') window.ScoutPanel.toggleHideVideo(p);
+          else if (act === 'db-menu') {
+            e.stopPropagation();
+            window.ScoutPanel.openDbContextMenu(e, p, el);
+          } else if (act === 'upgrade-db') window.ScoutPanel.upgradeDb(p);
+          else if (act === 'reveal-video') {
+            if (window.FileSystem && window.FileSystem.revealInExplorer) window.FileSystem.revealInExplorer(p);
+          } else if (act === 'hide-video') window.ScoutPanel.toggleHideVideo(p);
           else if (act === 'delete-video') window.ScoutPanel.deleteVideo(p, Number(el.getAttribute('data-vid-id')));
+        });
+        dbList.addEventListener('contextmenu', function (e) {
+          var el = e.target;
+          while (el && el !== dbList && !el.getAttribute('data-db-path')) el = el.parentNode;
+          if (!el || el === dbList) return;
+          e.preventDefault();
+          window.ScoutPanel.openDbContextMenu(e, el.getAttribute('data-db-path'), null);
         });
       }
 
       var scoutPage = _$('page-scout');
       if (scoutPage) {
+        scoutPage.addEventListener('dragenter', function (e) {
+          if (!_isExternalFileDrag(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (_hasOpenModal()) return;
+          _dragDepth++;
+          _updateDragFeedback(e);
+        });
+        scoutPage.addEventListener('dragover', function (e) {
+          if (!_isExternalFileDrag(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (_hasOpenModal()) {
+            _dragDepth = 0;
+            _clearDragFeedback();
+            return;
+          }
+          if (e.dataTransfer) {
+            try { e.dataTransfer.dropEffect = 'copy'; } catch (errDt) {}
+          }
+          _updateDragFeedback(e);
+        });
+        scoutPage.addEventListener('dragleave', function (e) {
+          if (_dragDepth <= 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          _dragDepth = Math.max(0, _dragDepth - 1);
+          if (_dragDepth === 0) _clearDragFeedback();
+        });
+        scoutPage.addEventListener('drop', function (e) {
+          if (!_isExternalFileDrag(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          _dragDepth = 0;
+          var targetRow = _findDropDbRow(e.target);
+          _clearDragFeedback();
+          if (_hasOpenModal()) return;
+          _handleDrop(e, targetRow);
+        });
         scoutPage.addEventListener('paste', function (e) {
           var cd = e.clipboardData;
           if (!cd || !cd.items) return;
@@ -1240,9 +2031,12 @@
       document.addEventListener('click', function (e) {
         var ctx = _$('scoutContextMenu');
         if (ctx && ctx.style.display !== 'none') ctx.style.display = 'none';
+        var dbCtx = _$('scoutDbContextMenu');
+        if (dbCtx && dbCtx.style.display !== 'none') dbCtx.style.display = 'none';
         var pop = _$('scoutSettingsPopover');
         var btn = _$('scoutSettingsBtn');
-        if (pop && pop.style.display !== 'none' && !pop.contains(e.target) && (!btn || !btn.contains(e.target))) {
+        var pill = _$('scoutMemPill');
+        if (pop && pop.style.display !== 'none' && !pop.contains(e.target) && (!btn || !btn.contains(e.target)) && (!pill || !pill.contains(e.target))) {
           pop.style.display = 'none';
         }
       });
@@ -1261,6 +2055,12 @@
             e.preventDefault();
             return;
           }
+          var dbCtx = _$('scoutDbContextMenu');
+          if (dbCtx && dbCtx.style.display !== 'none') {
+            dbCtx.style.display = 'none';
+            e.preventDefault();
+            return;
+          }
           var pop = _$('scoutSettingsPopover');
           if (pop && pop.style.display !== 'none') {
             pop.style.display = 'none';
@@ -1273,10 +2073,37 @@
             e.preventDefault();
             return;
           }
+          if (Object.keys(_selectedIds).length > 0) {
+            _clearSelectionState();
+            e.preventDefault();
+            return;
+          }
           return;
         }
         var tag = (e.target && e.target.tagName || '').toLowerCase();
         var inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
+        if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'a' && !inInput && !_hasOpenModal()) {
+          var store = window.ScoutStore.get();
+          if (store.heroDismissed) {
+            var activeGridId = _mode === 'flow' ? 'scoutFlowResultsGrid' : 'scoutResultsGrid';
+            var activeHits = _getHitsForGrid(activeGridId);
+            if (activeHits && activeHits.length) {
+              e.preventDefault();
+              for (var ai = 0; ai < activeHits.length; ai++) {
+                _selectedIds[_hitId(activeHits[ai])] = activeHits[ai];
+              }
+              var activeGrid = _$(activeGridId);
+              if (activeGrid) {
+                var cards = activeGrid.querySelectorAll('.clip-wrapper');
+                for (var ci = 0; ci < cards.length; ci++) {
+                  cards[ci].classList.add('selected');
+                }
+              }
+              _syncSelectionUI();
+            }
+          }
+          return;
+        }
         if ((e.key === '/' && !inInput) || ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'f')) {
           var sInp = _$('scoutSearchInput');
           if (sInp) {
@@ -1333,11 +2160,19 @@
       this.refreshDatabases();
       _populateGpuDevices();
       _syncSettingsUI();
+      _renderFlowMotionBar(false);
+      if (window.ScoutHandler && typeof window.ScoutHandler.daemonStatus === 'function') {
+        window.ScoutHandler.daemonStatus(function (err, st) {
+          if (!err && st) _updateDaemonState(st);
+        });
+      }
     },
 
     onDeactivate: function () {
       _stopHoverPreview();
       _stopPlaceholderTimer();
+      _dragDepth = 0;
+      _clearDragFeedback();
       var fv = _$('scoutFlowVideo');
       if (fv && typeof fv.pause === 'function') {
         try { fv.pause(); } catch (e) {}
@@ -1346,6 +2181,37 @@
       if (pop) pop.style.display = 'none';
       var ctx = _$('scoutContextMenu');
       if (ctx) ctx.style.display = 'none';
+      var dbCtx = _$('scoutDbContextMenu');
+      if (dbCtx) dbCtx.style.display = 'none';
+      if (window.ScoutHandler && typeof window.ScoutHandler.standbyModel === 'function' && !_memActionBusy && !_standbyInFlight) {
+        var st = typeof window.ScoutHandler.getDaemonState === 'function'
+          ? window.ScoutHandler.getDaemonState()
+          : _daemonState;
+        var backend = String((st && st.backend) || '').toLowerCase();
+        var busy = typeof window.ScoutHandler.isBusy === 'function' && window.ScoutHandler.isBusy();
+        if (st && st.running && st.loaded && !st.standby && backend !== 'cpu' && !busy) {
+          _standbyInFlight = true;
+          window.ScoutHandler.standbyModel(function () {
+            _standbyInFlight = false;
+            if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
+              _updateDaemonState(window.ScoutHandler.getDaemonState());
+            }
+          });
+        }
+      }
+    },
+
+    onAutoUpgradeEnabled: function () {
+      _upgradeAttempted = {};
+      _enqueueAutoUpgrades(_databases);
+    },
+
+    syncSettingsFromApp: function () {
+      _syncSettingsUI();
+    },
+
+    refreshGpuDevices: function () {
+      _populateGpuDevices();
     },
 
     syncVisibility: function () {
@@ -1440,6 +2306,19 @@
           }
           _renderDatabases();
           _enqueueAutoUpgrades(_databases);
+          for (var ex = 0; ex < _databases.length; ex++) {
+            var exDb = _databases[ex];
+            if (!exDb || !exDb.path) continue;
+            var exKey = _normPath(exDb.path);
+            if (window.ScoutStore && window.ScoutStore.isDatabaseExpanded && window.ScoutStore.isDatabaseExpanded(exDb.path) && !_videosByDb[exKey]) {
+              (function (targetPath, targetKey) {
+                window.ScoutHandler.listVideos(targetPath, function (vErr, vids) {
+                  _videosByDb[targetKey] = vErr ? [] : (vids || []);
+                  _renderDatabases();
+                });
+              })(exDb.path, exKey);
+            }
+          }
         }
 
         if (!extPaths.length || !window.ScoutHandler.databaseInfo) {
@@ -1511,7 +2390,44 @@
       if (fBtn) fBtn.classList.toggle('active', _mode === 'flow');
       if (sView) sView.style.display = _mode === 'search' ? '' : 'none';
       if (fView) fView.style.display = _mode === 'flow' ? '' : 'none';
+      _syncMotionFilterUI();
+      _renderFlowMotionBar(false);
       _updateGridTightClass(_$(_mode === 'flow' ? 'scoutFlowResultsGrid' : 'scoutResultsGrid'));
+    },
+
+    setDbFilter: function (val) {
+      _dbFilterQuery = String(val || '');
+      var inp = _$('scoutDbFilterInput');
+      if (inp && inp.value !== _dbFilterQuery) inp.value = _dbFilterQuery;
+      _renderDatabases();
+    },
+
+    pickHeroReferenceImage: function () {
+      if (!window.FileSystem || !window.FileSystem.openFileDialog) return;
+      var file = window.FileSystem.openFileDialog({
+        title: 'Select reference image',
+        multiple: false,
+        extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif']
+      });
+      if (!file) return;
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
+      _queryImagePath = Array.isArray(file) ? file[0] : file;
+      _queryImageIsTemp = false;
+      var heroInput = _$('scoutHeroInput');
+      var searchInput = _$('scoutSearchInput');
+      var q = heroInput ? heroInput.value.trim() : '';
+      if (searchInput && q) searchInput.value = q;
+      window.ScoutStore.setHeroDismissed(true);
+      _syncHeroState();
+      this.setMode('search');
+      this._syncRefImgUI();
+      if (_getReadyVisibleDbs().length > 0) {
+        this.runSearch();
+      } else {
+        _toast('Reference image attached.', 'info');
+      }
     },
 
     submitHeroSearch: function () {
@@ -1576,6 +2492,11 @@
           _prunePasteDir(dir);
           _queryImagePath = outPath;
           _queryImageIsTemp = true;
+          if (!window.ScoutStore.get().heroDismissed) {
+            window.ScoutStore.setHeroDismissed(true);
+            _syncHeroState();
+            window.ScoutPanel.setMode('search');
+          }
           window.ScoutPanel._syncRefImgUI();
           _toast('Reference image attached.', 'info');
         } catch (err) {
@@ -1614,10 +2535,12 @@
     setHybridWeight: function (val) {
       var w = Math.max(0, Math.min(1, (parseInt(val, 10) || 50) / 100));
       window.ScoutStore.updateSettings({ hybridTextWeight: w });
+      _scheduleAutoRerun(180);
     },
 
     clearSearch: function () {
       _searchSeq++;
+      _searchHasRun = false;
       _stopHoverPreview();
       var inp = _$('scoutSearchInput');
       if (inp) inp.value = '';
@@ -1645,9 +2568,12 @@
       var refImg = _queryImagePath || null;
       _ensureSelectedDbs(function (dbs) {
         var seq = ++_searchSeq;
+        _searchHasRun = true;
         _stopHoverPreview();
         _clearSelectionState();
         var store = window.ScoutStore.get();
+        var startSubjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
+        var simThresh = (store.settings && typeof store.settings.similarThreshold === 'number') ? store.settings.similarThreshold : 0.90;
         _setStatus('', false, false);
         _showLoadingState('scoutResultsGrid', 'Searching scenes...', 'Matching against selected collections');
         window.ScoutHandler.search({
@@ -1659,6 +2585,9 @@
           topK: store.settings.topK || 24,
           skipEdgesMs: store.settings.skipEpisodeEdges ? 150000 : 0,
           hideSimilar: store.settings.hideSimilarScenes !== false,
+          similarThreshold: simThresh,
+          startSubjects: startSubjects,
+          includeUnclear: !!(store.settings && store.settings.includeUnclear),
           device: _getDevice(),
           onProgress: function (p) {
             if (seq !== _searchSeq) return;
@@ -1697,6 +2626,8 @@
 
     setFlowClip: function (flowObj) {
       _flowFrom = flowObj;
+      _flowMotion = null;
+      var mSeq = ++_flowMotionSeq;
       var nameEl = _$('scoutFlowClipName');
       var vid = _$('scoutFlowVideo');
       var ph = _$('scoutFlowPlaceholder');
@@ -1721,7 +2652,57 @@
         vid.style.display = 'block';
       }
       if (ph) ph.style.display = 'none';
+      if (window.ScoutHandler && typeof window.ScoutHandler.clipMotion === 'function') {
+        _renderFlowMotionBar(true);
+        window.ScoutHandler.clipMotion(flowObj.path, {
+          startMs: flowObj.startMs,
+          endMs: flowObj.endMs
+        }, function (err, motion) {
+          if (mSeq !== _flowMotionSeq) return;
+          if (!err && motion) _flowMotion = motion;
+          _renderFlowMotionBar(false);
+        });
+      } else {
+        _renderFlowMotionBar(false);
+      }
       this.runFlowSearch();
+    },
+
+    matchFlowMotion: function () {
+      if (!_flowMotion || !_flowMotion.end || !_flowMotion.end.subject || _flowMotion.end.subject === 'unclear') return;
+      window.ScoutStore.updateSettings({ startSubjects: [_flowMotion.end.subject] });
+      _motionFilterOpen = true;
+      _syncMotionFilterUI();
+      this.runFlowSearch();
+    },
+
+    toggleMotionFilter: function () {
+      _motionFilterOpen = !_motionFilterOpen;
+      _syncMotionFilterUI();
+    },
+
+    toggleStartSubject: function (subject) {
+      if (!subject) return;
+      var store = window.ScoutStore.get();
+      var cur = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects.slice() : [];
+      var idx = cur.indexOf(subject);
+      if (idx === -1) cur.push(subject);
+      else cur.splice(idx, 1);
+      window.ScoutStore.updateSettings({ startSubjects: cur });
+      _syncMotionFilterUI();
+      _scheduleAutoRerun(0);
+    },
+
+    toggleIncludeUnclear: function (checked) {
+      window.ScoutStore.updateSettings({ includeUnclear: !!checked });
+      _syncMotionFilterUI();
+      _scheduleAutoRerun(0);
+    },
+
+    clearMotionFilter: function () {
+      window.ScoutStore.updateSettings({ startSubjects: [], includeUnclear: false });
+      _syncMotionFilterUI();
+      _scheduleAutoRerun(0);
     },
 
     runFlowSearch: function () {
@@ -1741,6 +2722,8 @@
         _stopHoverPreview();
         _clearSelectionState();
         var store = window.ScoutStore.get();
+        var startSubjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
+        var simThresh = (store.settings && typeof store.settings.similarThreshold === 'number') ? store.settings.similarThreshold : 0.90;
         _setStatus('', false, true);
         _showLoadingState('scoutFlowResultsGrid', 'Matching follow-up scenes...', 'Analyzing motion & visual continuity');
         window.ScoutHandler.search({
@@ -1750,6 +2733,9 @@
           topK: store.settings.topK || 24,
           skipEdgesMs: store.settings.skipEpisodeEdges ? 150000 : 0,
           hideSimilar: store.settings.hideSimilarScenes !== false,
+          similarThreshold: simThresh,
+          startSubjects: startSubjects,
+          includeUnclear: !!(store.settings && store.settings.includeUnclear),
           flowFrom: flowRef,
           device: _getDevice(),
           onProgress: function (p) {
@@ -1770,6 +2756,10 @@
             }
             return;
           }
+          if (res && res.flow) {
+            _flowMotion = res.flow;
+            _renderFlowMotionBar(false);
+          }
           _flowResults = (res && res.results) || [];
           _clearSelectionState();
           _setStatus(_flowResults.length + ' matching scene' + (_flowResults.length === 1 ? '' : 's'), false, true);
@@ -1785,9 +2775,11 @@
 
     toggleDbExpand: function (dbPath) {
       var key = _normPath(dbPath);
-      _expandedDbs[key] = !_expandedDbs[key];
+      var expanded = window.ScoutStore && typeof window.ScoutStore.toggleExpandedDatabase === 'function'
+        ? window.ScoutStore.toggleExpandedDatabase(dbPath)
+        : false;
       _renderDatabases();
-      if (_expandedDbs[key] && !_videosByDb[key]) {
+      if (expanded && !_videosByDb[key]) {
         window.ScoutHandler.listVideos(dbPath, function (err, vids) {
           _videosByDb[key] = err ? [] : (vids || []);
           _renderDatabases();
@@ -1843,6 +2835,7 @@
       var m = _$('scoutCreateDbModal');
       if (m) m.style.display = 'none';
       _createDbCustomPath = null;
+      _pendingDropFiles = null;
     },
 
     confirmCreateDb: function () {
@@ -1851,6 +2844,7 @@
       var target = _createDbCustomPath || name;
       if (!target) return;
       var isExternal = !!_createDbCustomPath;
+      var queuedDrop = _pendingDropFiles ? _pendingDropFiles.slice() : null;
       this.closeCreateModal();
       window.ScoutHandler.createDatabase(target, function (err, db) {
         if (err) {
@@ -1862,9 +2856,15 @@
           if (!_hasPath(window.ScoutStore.get().selectedDatabases, db.path)) {
             window.ScoutStore.toggleSelectedDatabase(db.path);
           }
+          if (!_findDbByPath(db.path)) {
+            _databases.push(db);
+          }
         }
         _toast('Created collection "' + (name || _basename(target)) + '"', 'success');
         window.ScoutPanel.refreshDatabases();
+        if (queuedDrop && queuedDrop.length && db && db.path) {
+          window.ScoutPanel.openAddEpisodesModal(db.path, queuedDrop);
+        }
       });
     },
 
@@ -1873,10 +2873,20 @@
       var file = window.FileSystem.openFileDialog({ multiple: false, extensions: ['scoutdb', 'db', 'scdb'] });
       var picked = Array.isArray(file) ? file[0] : file;
       if (!picked) return;
+      this.openExistingDbPath(picked);
+    },
+
+    openExistingDbPath: function (picked) {
+      if (!picked) return;
       var self = this;
 
       function onOpened(dbPath) {
-        window.ScoutStore.addExternalPath(dbPath);
+        if (window.ScoutStore && typeof window.ScoutStore.restorePath === 'function') {
+          window.ScoutStore.restorePath(dbPath);
+        }
+        if (!_isInsideRoot(dbPath)) {
+          window.ScoutStore.addExternalPath(dbPath);
+        }
         if (!_hasPath(window.ScoutStore.get().selectedDatabases, dbPath)) {
           window.ScoutStore.toggleSelectedDatabase(dbPath);
         }
@@ -1888,13 +2898,13 @@
           var appS = (window.App && window.App.settings) || {};
           if (appS.scoutAutoUpgradeDatabases) {
             _showProgress('Upgrading database to v4...', 50, 100);
-            window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr) {
+            window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr, upRes) {
               _hideProgress();
               if (upErr) {
                 _toast(upErr.message || 'Database upgrade failed', 'error');
                 return;
               }
-              _toast('Database upgraded to v4.', 'success');
+              _toast(_formatUpgradeSuccessToast(upRes), 'success');
               onOpened(picked);
             });
           } else {
@@ -1903,13 +2913,13 @@
               '"' + _basename(picked) + '" uses an older database schema. Upgrade it to v4 now?',
               function () {
                 _showProgress('Upgrading database to v4...', 50, 100);
-                window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr) {
+                window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr, upRes) {
                   _hideProgress();
                   if (upErr) {
                     _toast(upErr.message || 'Database upgrade failed', 'error');
                     return;
                   }
-                  _toast('Database upgraded to v4.', 'success');
+                  _toast(_formatUpgradeSuccessToast(upRes), 'success');
                   onOpened(picked);
                 });
               },
@@ -1996,15 +3006,242 @@
       var appS = (window.App && window.App.settings) || {};
       _upgradeAttempted[_normPath(dbPath)] = true;
       _showProgress('Upgrading database to v4...', 50, 100);
-      window.ScoutHandler.upgradeDatabase(dbPath, appS.scoutBackupBeforeUpgrade !== false, function (err) {
+      window.ScoutHandler.upgradeDatabase(dbPath, appS.scoutBackupBeforeUpgrade !== false, function (err, res) {
         _hideProgress();
         if (err) {
           _toast(err.message || 'Upgrade failed', 'error');
           return;
         }
-        _toast('Database upgraded to v4.', 'success');
+        _toast(_formatUpgradeSuccessToast(res), 'success');
         window.ScoutPanel.refreshDatabases();
       });
+    },
+
+    openDbContextMenu: function (ev, dbPath, anchorEl) {
+      var db = _findDbByPath(dbPath);
+      if (!db) return;
+      _ctxDbPath = db.path;
+
+      var hitMenu = _$('scoutContextMenu');
+      if (hitMenu) hitMenu.style.display = 'none';
+      var pop = _$('scoutSettingsPopover');
+      if (pop) pop.style.display = 'none';
+
+      var menu = _$('scoutDbContextMenu');
+      if (!menu) return;
+
+      var ready = _isDbReady(db);
+      var needsUpgrade = db.schemaStatus === 'needs_upgrade';
+      var addBtn = _$('scoutDbCtxAdd');
+      var relinkBtn = _$('scoutDbCtxRelink');
+      var thumbsBtn = _$('scoutDbCtxThumbs');
+      var motionBtn = _$('scoutDbCtxMotion');
+      var toggleBtn = _$('scoutDbCtxToggleAll');
+      var upgradeBtn = _$('scoutDbCtxUpgrade');
+      var revealBtn = _$('scoutDbCtxReveal');
+
+      if (addBtn) addBtn.disabled = !ready;
+      if (relinkBtn) relinkBtn.disabled = !ready;
+      if (thumbsBtn) thumbsBtn.disabled = !ready;
+      if (motionBtn) motionBtn.disabled = !ready;
+      if (toggleBtn) {
+        toggleBtn.disabled = !ready;
+        var cachedVids = _videosByDb[_normPath(db.path)];
+        var allHidden = false;
+        if (cachedVids && cachedVids.length) {
+          allHidden = true;
+          for (var vi = 0; vi < cachedVids.length; vi++) {
+            if (!window.ScoutStore.isVideoHidden(cachedVids[vi].filepath)) {
+              allHidden = false;
+              break;
+            }
+          }
+        }
+        toggleBtn.textContent = allHidden ? 'Show All Episodes' : 'Hide All Episodes';
+      }
+      if (upgradeBtn) upgradeBtn.style.display = needsUpgrade ? '' : 'none';
+      if (revealBtn) {
+        var isWin = window.FileSystem && typeof window.FileSystem.isWindows === 'function' && window.FileSystem.isWindows();
+        revealBtn.textContent = isWin ? 'Reveal in Explorer' : 'Reveal in Finder';
+      }
+
+      menu.style.visibility = 'hidden';
+      menu.style.display = 'flex';
+      var mw = menu.offsetWidth || 200;
+      var mh = menu.offsetHeight || 260;
+      var anchorX = ev && typeof ev.clientX === 'number' ? ev.clientX : 16;
+      var anchorY = ev && typeof ev.clientY === 'number' ? ev.clientY : 60;
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+        var r = anchorEl.getBoundingClientRect();
+        anchorX = r.right - mw;
+        anchorY = r.bottom + 4;
+      }
+      var left = Math.max(8, Math.min(anchorX, window.innerWidth - mw - 8));
+      var top = Math.max(8, Math.min(anchorY, window.innerHeight - mh - 8));
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+      menu.style.visibility = '';
+    },
+
+    dbCtxAddVideos: function () {
+      if (!_ctxDbPath) return;
+      this.openAddEpisodesModal(_ctxDbPath);
+    },
+
+    dbCtxRelink: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath || !window.FileSystem || !window.FileSystem.openFolderDialog) return;
+      var dir = window.FileSystem.openFolderDialog('Select folder to relink moved videos');
+      if (!dir) return;
+      _showProgress('Relinking moved videos...', 50, 100);
+      window.ScoutHandler.relinkDatabase(dbPath, [dir], true, function (err, res) {
+        _hideProgress();
+        if (err) {
+          _toast(err.message || 'Relink failed', 'error');
+          return;
+        }
+        var checked = (res && res.checked) || 0;
+        var missing = (res && res.missing) || 0;
+        var relinked = (res && res.relinked) || 0;
+        _toast('Checked ' + checked + ' (' + missing + ' missing) \u00b7 Relinked ' + relinked, relinked > 0 ? 'success' : 'info');
+        delete _videosByDb[_normPath(dbPath)];
+        window.ScoutPanel.refreshDatabases();
+      });
+    },
+
+    dbCtxGenerateThumbs: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.generateThumbnails) return;
+      if (_isDaemonBusy()) {
+        _toast('Wait for the current Scene Scout job to finish first.', 'error');
+        return;
+      }
+      _showProgress('Generating thumbnails...', 0, 100);
+      window.ScoutHandler.generateThumbnails(dbPath, {
+        missingOnly: false,
+        trackActive: true,
+        onProgress: function (p) {
+          _showProgress('Generating thumbnails...', (p && p.done) || 0, (p && p.total) || 100);
+        }
+      }, function (err, res) {
+        _hideProgress();
+        if (err) {
+          if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
+            _toast('Thumbnail generation canceled.', 'info');
+          } else {
+            _toast(err.message || 'Thumbnail generation failed', 'error');
+          }
+          return;
+        }
+        var count = (res && typeof res.generated === 'number') ? res.generated : 0;
+        _toast('Generated ' + count + ' thumbnail' + (count === 1 ? '' : 's') + '.', 'success');
+      });
+    },
+
+    dbCtxBackfillMotion: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.backfillMotion) return;
+      if (_isDaemonBusy()) {
+        _toast('Wait for the current Scene Scout job to finish first.', 'error');
+        return;
+      }
+      _showProgress('Measuring motion tags...', 0, 100);
+      window.ScoutHandler.backfillMotion(dbPath, {
+        trackActive: true,
+        onProgress: function (p) {
+          _showProgress('Measuring motion tags...', (p && p.done) || 0, (p && p.total) || 100);
+        }
+      }, function (err, res) {
+        _hideProgress();
+        if (err) {
+          if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
+            _toast('Motion tagging canceled.', 'info');
+          } else {
+            _toast(err.message || 'Backfill motion failed', 'error');
+          }
+          return;
+        }
+        var count = (res && typeof res.scenes === 'number') ? res.scenes : 0;
+        _toast('Measured motion for ' + count + ' scene' + (count === 1 ? '' : 's') + '.', 'success');
+      });
+    },
+
+    dbCtxToggleAllVideos: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath) return;
+      var key = _normPath(dbPath);
+
+      function applyBulk(vids) {
+        if (!vids || !vids.length) {
+          _toast('No videos in this collection.', 'info');
+          return;
+        }
+        var paths = [];
+        var allHidden = true;
+        for (var i = 0; i < vids.length; i++) {
+          if (!vids[i] || !vids[i].filepath) continue;
+          paths.push(vids[i].filepath);
+          if (!window.ScoutStore.isVideoHidden(vids[i].filepath)) allHidden = false;
+        }
+        if (!paths.length) return;
+        var nextHidden = !allHidden;
+        if (window.ScoutStore && typeof window.ScoutStore.setVideosHidden === 'function') {
+          window.ScoutStore.setVideosHidden(paths, nextHidden);
+        } else {
+          for (var j = 0; j < paths.length; j++) {
+            var isH = window.ScoutStore.isVideoHidden(paths[j]);
+            if (isH !== nextHidden) window.ScoutStore.toggleHiddenVideo(paths[j]);
+          }
+        }
+        _renderDatabases();
+        _toast(nextHidden ? ('Hidden all ' + paths.length + ' episodes.') : ('Shown all ' + paths.length + ' episodes.'), 'info');
+      }
+
+      if (_videosByDb[key]) {
+        applyBulk(_videosByDb[key]);
+      } else {
+        window.ScoutHandler.listVideos(dbPath, function (err, vids) {
+          if (err) {
+            _toast(err.message || 'Failed to load videos', 'error');
+            return;
+          }
+          _videosByDb[key] = vids || [];
+          applyBulk(_videosByDb[key]);
+        });
+      }
+    },
+
+    dbCtxUpgrade: function () {
+      if (_ctxDbPath) this.upgradeDb(_ctxDbPath);
+    },
+
+    dbCtxRename: function () {
+      if (_ctxDbPath) this.renameDb(_ctxDbPath);
+    },
+
+    dbCtxReveal: function () {
+      if (_ctxDbPath && window.FileSystem && window.FileSystem.revealInExplorer) {
+        window.FileSystem.revealInExplorer(_ctxDbPath);
+      }
+    },
+
+    dbCtxRemoveFromList: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath) return;
+      var db = _findDbByPath(dbPath);
+      var name = window.ScoutStore.getDisplayName(db || { path: dbPath, name: _basename(dbPath) });
+      window.ScoutStore.unloadPath(dbPath);
+      delete _videosByDb[_normPath(dbPath)];
+      _renderDatabases();
+      _toast('Removed "' + name + '" from list.', 'info');
+    },
+
+    dbCtxDeleteFromDisk: function () {
+      var dbPath = _ctxDbPath;
+      if (!dbPath) return;
+      var db = _findDbByPath(dbPath);
+      var name = (db && db.name) || _basename(dbPath);
+      this.deleteDb(dbPath, name);
     },
 
     toggleHideVideo: function (videoPath) {
@@ -2025,10 +3262,9 @@
       });
     },
 
-    openAddEpisodesModal: function () {
-      _addFiles = [];
-      var listEl = _$('scoutAddFilesList');
-      if (listEl) listEl.textContent = 'No files selected';
+    openAddEpisodesModal: function (preselectDbPath, prefillFiles) {
+      _addFiles = Array.isArray(prefillFiles) && prefillFiles.length ? prefillFiles.slice() : [];
+      this._renderAddFilesList();
       var sel = _$('scoutAddDbSelect');
       if (sel) {
         var ready = _getReadyVisibleDbs();
@@ -2037,9 +3273,40 @@
           html += '<option value="' + _esc(ready[i].path) + '">' + _esc(window.ScoutStore.getDisplayName(ready[i])) + '</option>';
         }
         sel.innerHTML = html;
+        var chosenVal = '';
+        if (preselectDbPath) {
+          for (var p = 0; p < ready.length; p++) {
+            if (_samePath(ready[p].path, preselectDbPath)) {
+              chosenVal = ready[p].path;
+              break;
+            }
+          }
+        }
+        if (!chosenVal && ready.length) {
+          var selDbs = window.ScoutStore.get().selectedDatabases || [];
+          for (var s = 0; s < selDbs.length && !chosenVal; s++) {
+            for (var r = 0; r < ready.length; r++) {
+              if (_samePath(ready[r].path, selDbs[s])) {
+                chosenVal = ready[r].path;
+                break;
+              }
+            }
+          }
+          if (!chosenVal) chosenVal = ready[0].path;
+        }
+        if (chosenVal) sel.value = chosenVal;
         if (window.CustomSelect) {
           window.CustomSelect.enhance(sel);
           window.CustomSelect.syncLabel(sel);
+        }
+      }
+      var detSel = _$('scoutAddDetectorSelect');
+      if (detSel) {
+        var storeS = window.ScoutStore.get().settings || {};
+        detSel.value = storeS.lastIndexDetection || 'keyframe_detection';
+        if (window.CustomSelect) {
+          window.CustomSelect.enhance(detSel);
+          window.CustomSelect.syncLabel(detSel);
         }
       }
       var m = _$('scoutAddEpisodesModal');
@@ -2104,6 +3371,7 @@
         _toast('Choose at least one video file.', 'error');
         return;
       }
+      window.ScoutStore.updateSettings({ lastIndexDetection: detector });
       this.closeAddEpisodesModal();
       var files = _addFiles.slice();
       var idx = 0;
@@ -2173,20 +3441,37 @@
       var n = Math.max(1, Math.min(500, parseInt(val, 10) || 24));
       window.ScoutStore.updateSettings({ topK: n });
       _syncSettingsUI();
+      _scheduleAutoRerun(120);
     },
 
     toggleHideSimilar: function (checked) {
       window.ScoutStore.updateSettings({ hideSimilarScenes: !!checked });
+      _syncSettingsUI();
+      _scheduleAutoRerun(0);
+    },
+
+    setSimilarThreshold: function (val) {
+      var n = parseFloat(val);
+      if (isNaN(n)) n = 0.90;
+      n = Math.max(0.50, Math.min(0.99, Math.round(n * 100) / 100));
+      window.ScoutStore.updateSettings({ similarThreshold: n });
+      var valEl = _$('scoutDedupVal');
+      if (valEl) valEl.textContent = Math.round(n * 100) + '%';
+      _scheduleAutoRerun(180);
     },
 
     toggleSkipEdges: function (checked) {
       window.ScoutStore.updateSettings({ skipEpisodeEdges: !!checked });
+      _scheduleAutoRerun(0);
     },
 
     setIndexingQuality: function (val) {
       if (window.App && window.App.settings) {
         window.App.settings.scoutIndexingQuality = val;
         if (window.StorageManager) window.StorageManager.saveSettings(window.App.settings);
+        if (window.SettingsPanel && typeof window.SettingsPanel.syncScoutSettings === 'function') {
+          window.SettingsPanel.syncScoutSettings(window.App.settings);
+        }
       }
     },
 
@@ -2194,15 +3479,78 @@
       if (window.App && window.App.settings) {
         window.App.settings.scoutComputeDevice = val;
         if (window.StorageManager) window.StorageManager.saveSettings(window.App.settings);
+        if (window.SettingsPanel && typeof window.SettingsPanel.syncScoutSettings === 'function') {
+          window.SettingsPanel.syncScoutSettings(window.App.settings);
+        }
       }
-      if (window.ScoutHandler && window.ScoutHandler.unloadModel) {
+      if (window.ScoutHandler && window.ScoutHandler.unloadModel && !_isDaemonBusy()) {
         window.ScoutHandler.unloadModel(function () {});
       }
     },
 
+    onMemPillClick: function () {
+      var st = _daemonState;
+      if (st.loading) {
+        _toast('Scene Scout AI model is loading...', 'info');
+        return;
+      }
+      if (st.running && st.loaded) {
+        this.freeMemory();
+        return;
+      }
+      this.toggleSettingsPopover();
+    },
+
+    standbyMemory: function () {
+      if (!window.ScoutHandler || !window.ScoutHandler.standbyModel) return;
+      if (_isDaemonBusy()) {
+        _toast('Model is busy with an active job.', 'error');
+        return;
+      }
+      _memActionBusy = true;
+      _renderDaemonStatus();
+      window.ScoutHandler.standbyModel(function (err, res) {
+        _memActionBusy = false;
+        if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
+          _updateDaemonState(window.ScoutHandler.getDaemonState());
+        } else {
+          _renderDaemonStatus();
+        }
+        if (err) {
+          _toast(err.message || 'Could not enter standby.', 'error');
+          return;
+        }
+        if (res && res.state === 'busy') {
+          _toast('Cannot enter standby while an indexing job is active.', 'error');
+          return;
+        }
+        if (res && res.state === 'unloaded') {
+          _toast('Scene Scout AI model is already unloaded.', 'info');
+          return;
+        }
+        _toast('AI moved to RAM standby (VRAM freed).', 'success');
+      });
+    },
+
     freeMemory: function () {
       if (!window.ScoutHandler || !window.ScoutHandler.unloadModel) return;
-      window.ScoutHandler.unloadModel(function () {
+      if (_isDaemonBusy()) {
+        _toast('Model is busy with an active job.', 'error');
+        return;
+      }
+      _memActionBusy = true;
+      _renderDaemonStatus();
+      window.ScoutHandler.unloadModel(function (err) {
+        _memActionBusy = false;
+        if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
+          _updateDaemonState(window.ScoutHandler.getDaemonState());
+        } else {
+          _renderDaemonStatus();
+        }
+        if (err) {
+          _toast(err.code === 'BUSY' ? 'Cannot unload while an indexing job is active.' : (err.message || 'Failed to free AI memory.'), 'error');
+          return;
+        }
         _toast('Scene Scout AI memory freed.', 'success');
       });
     },
@@ -2283,6 +3631,15 @@
       if (card) card.classList.toggle('selected', isSel);
     },
 
+    onHitDblClick: function (ev, idx, gridId) {
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+      var hits = _getHitsForGrid(gridId);
+      if (hits[idx]) _importHitsToNLE([hits[idx]], 'playhead');
+    },
+
     clearSelection: function () {
       _clearSelectionState();
     },
@@ -2301,6 +3658,8 @@
 
     onHitContext: function (ev, idx, gridId) {
       ev.preventDefault();
+      var dbMenu = _$('scoutDbContextMenu');
+      if (dbMenu) dbMenu.style.display = 'none';
       var hits = _getHitsForGrid(gridId);
       _ctxHit = hits[idx] || null;
       if (!_ctxHit) return;

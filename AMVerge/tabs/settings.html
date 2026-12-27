@@ -344,6 +344,75 @@
             </div>
           </div>
         </div>
+
+        <div class="settings-section-block">
+          <div class="settings-section-title">Scene Scout</div>
+          <div class="settings-group">
+            <div class="settings-row">
+              <div class="settings-label-stack">
+                <span class="settings-label">Indexing Quality</span>
+                <span class="settings-sublabel">Higher quality embeds more frames per scene</span>
+              </div>
+              <div class="settings-control">
+                <select class="settings-select" id="settingsScoutQuality" onchange="App.saveSettings()">
+                  <option value="instant">Instant</option>
+                  <option value="fast">Fast</option>
+                  <option value="balanced">Balanced</option>
+                  <option value="thorough">Thorough</option>
+                </select>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-label-stack">
+                <span class="settings-label">Compute Device</span>
+                <span class="settings-sublabel">Hardware used for indexing and search</span>
+              </div>
+              <div class="settings-control">
+                <select class="settings-select" id="settingsScoutDevice" onchange="App.saveSettings()">
+                  <option value="auto">Auto</option>
+                  <option value="gpu">GPU</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </div>
+            </div>
+            <div class="settings-row settings-row-inline settings-row-scout-toggle">
+              <div class="settings-label-stack">
+                <span class="settings-label">Auto-upgrade legacy databases</span>
+                <span class="settings-sublabel">Upgrade older v3 collections automatically</span>
+              </div>
+              <div class="settings-control">
+                <label class="custom-checkbox">
+                  <input type="checkbox" id="settingsScoutAutoUpgrade" checked onchange="SettingsPanel.onScoutUpgradeSettingChange()">
+                  <span class="checkmark"></span>
+                </label>
+              </div>
+            </div>
+            <div class="settings-row settings-row-inline settings-row-scout-toggle">
+              <div class="settings-label-stack">
+                <span class="settings-label">Backup before upgrade</span>
+                <span class="settings-sublabel">Save a .bak copy before migrating schema</span>
+                <span class="settings-sublabel settings-sublabel-warn" id="settingsScoutNoBackupWarn" style="display:none">Legacy collections will upgrade in-place without a backup copy.</span>
+              </div>
+              <div class="settings-control">
+                <label class="custom-checkbox">
+                  <input type="checkbox" id="settingsScoutBackupUpgrade" checked onchange="SettingsPanel.onScoutUpgradeSettingChange()">
+                  <span class="checkmark"></span>
+                </label>
+              </div>
+            </div>
+            <div class="settings-row settings-row-inline settings-row-scout-folder">
+              <div class="settings-label-stack">
+                <span class="settings-label">Collections Folder</span>
+                <span class="settings-sublabel">Where Scene Scout stores .scoutdb files</span>
+              </div>
+              <div class="settings-control settings-control-end">
+                <button type="button" class="button button-small" id="settingsScoutOpenFolderBtn" onclick="SettingsPanel.openScoutCollectionsDir()">
+                  <svg class="icon"><use href="#icon-folder-open"/></svg><span>Open</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="settings-tab-pane" data-settings-tab="system">
