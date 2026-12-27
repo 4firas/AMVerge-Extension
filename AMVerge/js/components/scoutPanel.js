@@ -1,7 +1,3 @@
-/**
- * Scene Scout UI Panel Controller
- * 1:1 Desktop parity for AMVerge-Extension (CEP)
- */
 (function () {
   var PLACEHOLDERS = [
     'sword fight in the rain...',
@@ -11,15 +7,23 @@
     'character looking up at the sky...'
   ];
 
+  var MAX_PASTE_BYTES = 50 * 1024 * 1024;
+
   var _databases = [];
   var _videosByDb = {};
   var _expandedDbs = {};
   var _backfilledDbs = {};
-  var _mode = 'search'; // 'search' | 'flow'
+  var _upgradeAttempted = {};
+  var _upgradeQueue = [];
+  var _upgrading = false;
+  var _upgradeSucceededAny = false;
+  var _mode = 'search';
   var _results = [];
   var _flowResults = [];
   var _selectedIds = {};
-  var _flowFrom = null; // { path, startMs, endMs }
+  var _lastClickedIdx = -1;
+  var _lastClickedGrid = null;
+  var _flowFrom = null;
   var _addFiles = [];
   var _pendingActionAfterDbPrompt = null;
   var _ctxHit = null;
@@ -27,32 +31,171 @@
   var _renameDbPath = null;
   var _confirmAction = null;
   var _queryImagePath = null;
+  var _queryImageIsTemp = false;
+  var _pastedTempFiles = [];
   var _createDbCustomPath = null;
   var _packInstalled = true;
   var _initialized = false;
   var _placeholderIdx = 0;
+  var _placeholderTimer = null;
+  var _searchSeq = 0;
+  var _flowSearchSeq = 0;
+  var _indexingDbPath = null;
+  var _logoLoading = false;
+  var _logoMounted = false;
+  var _hoverVideo = null;
+  var _hoverTimer = null;
 
   var VIDEO_EXTS = {
     mp4: 1, mkv: 1, mov: 1, avi: 1, webm: 1, m4v: 1, mpg: 1, mpeg: 1,
     ts: 1, m2ts: 1, flv: 1, wmv: 1, ogv: 1, '3gp': 1, vob: 1, rmvb: 1, asf: 1, mxf: 1
   };
 
+  var LOGO_COLOR_TO_ACCENT = {
+    '#7CF2EE': 'ss-logo-light', '#78ECE7': 'ss-logo-light',
+    '#4BD1D4': 'ss-logo-base', '#56B7B7': 'ss-logo-mid',
+    '#26A4A4': 'ss-logo-dark', '#129B9B': 'ss-logo-deep',
+    '#FCC18A': 'ss-logo-white-light', '#F7BA7D': 'ss-logo-white-light',
+    '#F5A656': 'ss-logo-white-base', '#FD983F': 'ss-logo-white-base', '#FA8F49': 'ss-logo-white-base',
+    '#FB8B39': 'ss-logo-white-mid', '#FB8935': 'ss-logo-white-mid', '#FB7B1E': 'ss-logo-white-mid',
+    '#F56E1B': 'ss-logo-white-dark', '#FA6E07': 'ss-logo-white-dark', '#FA6D05': 'ss-logo-white-dark', '#F76610': 'ss-logo-white-dark',
+    '#F86306': 'ss-logo-white-deep', '#F45908': 'ss-logo-white-deep'
+  };
+
   function _$(id) { return document.getElementById(id); }
 
-  function _logErr(scope, err) {
-    if (window.ConsolePanel && window.ConsolePanel.log) {
-      window.ConsolePanel.log('[Scout:' + scope + '] ' + (err && err.message ? err.message : err));
+  function _log(level, scope, msg) {
+    if (typeof window.dbg === 'function') {
+      window.dbg(level, 'Scout:' + scope, String(msg || ''));
     }
+  }
+
+  function _logErr(scope, err) {
+    _log('error', scope, err && err.message ? err.message : String(err || 'Unknown error'));
   }
 
   function _toast(msg, type) {
     if (typeof window.showToast === 'function') window.showToast(msg, type || 'info');
   }
 
+  function _normPath(p) {
+    if (window.ScoutStore && typeof window.ScoutStore.normPath === 'function') {
+      return window.ScoutStore.normPath(p);
+    }
+    var s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    if (typeof process !== 'undefined' && process.platform === 'win32') {
+      s = s.toLowerCase();
+    }
+    return s;
+  }
+
+  function _samePath(a, b) {
+    if (window.ScoutStore && typeof window.ScoutStore.samePath === 'function') {
+      return window.ScoutStore.samePath(a, b);
+    }
+    return _normPath(a) === _normPath(b);
+  }
+
+  function _hasPath(list, target) {
+    if (!list || !list.length) return false;
+    for (var i = 0; i < list.length; i++) {
+      if (_samePath(list[i], target)) return true;
+    }
+    return false;
+  }
+
+  function _findDbByPath(dbPath) {
+    for (var i = 0; i < _databases.length; i++) {
+      if (_samePath(_databases[i].path, dbPath)) return _databases[i];
+    }
+    return null;
+  }
+
+  function _basename(p) {
+    if (!p) return '';
+    return String(p).replace(/\\/g, '/').split('/').pop() || p;
+  }
+
+  function _fileStem(p) {
+    var base = _basename(p);
+    var dot = base.lastIndexOf('.');
+    return (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+  }
+
+  function _resolveDbPathsForHit(hit) {
+    if (!hit || !hit.database) return [];
+    var raw = String(hit.database);
+    var exact = _findDbByPath(raw);
+    if (exact && exact.path) return [exact.path];
+
+    var targetStem = _fileStem(raw);
+    var store = window.ScoutStore ? window.ScoutStore.get() : { selectedDatabases: [] };
+    var selected = store.selectedDatabases || [];
+    var matched = [];
+    var seen = {};
+    var i;
+
+    for (i = 0; i < selected.length; i++) {
+      if (_fileStem(selected[i]) === targetStem) {
+        var nk = _normPath(selected[i]);
+        if (!seen[nk]) {
+          seen[nk] = true;
+          matched.push(selected[i]);
+        }
+      }
+    }
+    if (matched.length) return matched;
+
+    for (i = 0; i < _databases.length; i++) {
+      var db = _databases[i];
+      if (db && db.path && (_fileStem(db.path) === targetStem || (db.name && String(db.name).toLowerCase() === targetStem))) {
+        var nk2 = _normPath(db.path);
+        if (!seen[nk2]) {
+          seen[nk2] = true;
+          matched.push(db.path);
+        }
+      }
+    }
+    return matched.length ? matched : [raw];
+  }
+
+  function _esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function _thumbDataUrl(b64) {
-    if (!b64) return '';
-    var mime = b64.indexOf('/9j/') === 0 ? 'image/jpeg' : 'image/webp';
-    return 'data:' + mime + ';base64,' + b64;
+    if (!b64 || typeof b64 !== 'string') return '';
+    var clean = b64.replace(/\s+/g, '');
+    if (!clean || !/^[A-Za-z0-9+/=]+$/.test(clean)) return '';
+    var mime = 'image/jpeg';
+    if (clean.indexOf('UklGR') === 0) mime = 'image/webp';
+    else if (clean.indexOf('iVBOR') === 0) mime = 'image/png';
+    return 'data:' + mime + ';base64,' + clean;
+  }
+
+  function _safeThumbSrc(url) {
+    if (!url || typeof url !== 'string') return '';
+    if (/^data:image\/(jpeg|webp|png);base64,[A-Za-z0-9+/=]+$/.test(url)) return url;
+    return '';
+  }
+
+  function _fileUrl(p) {
+    if (!p) return '';
+    if (window.FileSystem && typeof window.FileSystem.fileUrl === 'function') {
+      return window.FileSystem.fileUrl(p);
+    }
+    return 'file:///' + String(p).replace(/\\/g, '/').replace(/^\/+/, '');
+  }
+
+  function _base64ToBuffer(b64) {
+    var fromFn = typeof Buffer !== 'undefined' && typeof Buffer['from'] === 'function' ? Buffer['from'] : null;
+    if (fromFn) return fromFn(b64, 'base64');
+    return new Buffer(b64, 'base64');
   }
 
   function _scanVideoFolder(dir, depth, out) {
@@ -75,19 +218,6 @@
     }
   }
 
-  function _esc(str) {
-    return String(str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function _basename(p) {
-    if (!p) return '';
-    return String(p).replace(/\\/g, '/').split('/').pop() || p;
-  }
-
   function _fmtTime(sec) {
     var s = Math.max(0, Number(sec) || 0);
     var m = Math.floor(s / 60);
@@ -107,6 +237,69 @@
   function _getQuality() {
     var appS = (window.App && window.App.settings) || {};
     return appS.scoutIndexingQuality || 'balanced';
+  }
+
+  function _getHostShort() {
+    if (window.App && typeof window.App.getHostShortName === 'function') {
+      return window.App.getHostShortName();
+    }
+    return 'AE';
+  }
+
+  function _syncHostLabels() {
+    var host = _getHostShort();
+    var nodes = document.querySelectorAll('#page-scout [data-scout-host]');
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].textContent = host;
+    }
+  }
+
+  function _parseAccentRgb() {
+    var rootStyle = null;
+    try {
+      rootStyle = window.getComputedStyle(document.documentElement);
+    } catch (e) {}
+    if (rootStyle) {
+      var rgbRaw = String(rootStyle.getPropertyValue('--accent-rgb') || '').trim();
+      var parts = rgbRaw.split(',');
+      if (parts.length === 3) {
+        var r = parseInt(parts[0], 10);
+        var g = parseInt(parts[1], 10);
+        var b = parseInt(parts[2], 10);
+        if (!isNaN(r) && !isNaN(g) && !isNaN(b)) return [r, g, b];
+      }
+      var hex = String(rootStyle.getPropertyValue('--accent') || '').trim().replace('#', '');
+      if (hex.length === 3) {
+        hex = hex.charAt(0) + hex.charAt(0) + hex.charAt(1) + hex.charAt(1) + hex.charAt(2) + hex.charAt(2);
+      }
+      if (/^[0-9a-f]{6}$/i.test(hex)) {
+        return [
+          parseInt(hex.slice(0, 2), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(4, 6), 16)
+        ];
+      }
+    }
+    return [34, 197, 94];
+  }
+
+  function _mixRgb(a, b, weightA) {
+    var wb = 1 - weightA;
+    var r = Math.max(0, Math.min(255, Math.round(a[0] * weightA + b[0] * wb)));
+    var g = Math.max(0, Math.min(255, Math.round(a[1] * weightA + b[1] * wb)));
+    var bl = Math.max(0, Math.min(255, Math.round(a[2] * weightA + b[2] * wb)));
+    return 'rgb(' + r + ', ' + g + ', ' + bl + ')';
+  }
+
+  function _syncLogoPalette() {
+    var el = _$('scoutHeroLogo');
+    if (!el) return;
+    var rgb = _parseAccentRgb();
+    el.style.setProperty('--ss-logo-light', _mixRgb(rgb, [255, 255, 255], 0.55));
+    el.style.setProperty('--ss-logo-base', 'rgb(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ')');
+    el.style.setProperty('--ss-logo-mid', _mixRgb(rgb, [0, 0, 0], 0.82));
+    el.style.setProperty('--ss-logo-dark', _mixRgb(rgb, [0, 0, 0], 0.70));
+    el.style.setProperty('--ss-logo-deep', _mixRgb(rgb, [0, 0, 0], 0.60));
   }
 
   function _showProgress(label, done, total) {
@@ -181,30 +374,51 @@
     var edgeChk = _$('scoutSkipEdgesChk');
     if (edgeChk) edgeChk.checked = !!store.settings.skipEpisodeEdges;
     var qSel = _$('scoutQualitySelect');
-    if (qSel) qSel.value = _getQuality();
+    if (qSel) {
+      qSel.value = _getQuality();
+      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
+        window.CustomSelect.syncLabel(qSel);
+      }
+    }
     var dSel = _$('scoutDeviceSelect');
-    if (dSel) dSel.value = _getDevice();
+    if (dSel) {
+      dSel.value = _getDevice();
+      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
+        window.CustomSelect.syncLabel(dSel);
+      }
+    }
   }
 
   function _syncSelectionUI() {
     var count = Object.keys(_selectedIds).length;
+    var bar = _$('scoutSelectionBar');
     var lbl = _$('scoutSelCount');
-    var btn = _$('scoutImportSelBtn');
-    if (lbl) {
-      lbl.style.display = count > 0 ? '' : 'none';
-      lbl.textContent = count + ' selected';
+    if (lbl) lbl.textContent = count + ' selected';
+    if (bar) bar.style.display = count > 0 ? 'flex' : 'none';
+  }
+
+  function _clearSelectionState() {
+    _selectedIds = {};
+    _lastClickedIdx = -1;
+    _lastClickedGrid = null;
+    _syncSelectionUI();
+    var selectedCards = document.querySelectorAll('#page-scout .clip-wrapper.selected');
+    for (var i = 0; i < selectedCards.length; i++) {
+      selectedCards[i].classList.remove('selected');
     }
-    if (btn) btn.style.display = count > 0 ? '' : 'none';
   }
 
   function _populateGpuDevices() {
     if (!window.ScoutHandler || !window.ScoutHandler.listGpuDevices) return;
-    window.ScoutHandler.listGpuDevices().then(function (res) {
+    window.ScoutHandler.listGpuDevices(function (err, res) {
+      if (err) {
+        _logErr('listGpuDevices', err);
+        return;
+      }
       var devices = (res && res.devices) || [];
       var sel = _$('scoutDeviceSelect');
       if (!sel || !devices.length) return;
       var cur = _getDevice();
-      // Keep base options (auto, gpu, cpu) and append specific devices
       while (sel.options.length > 3) sel.remove(3);
       for (var i = 0; i < devices.length; i++) {
         var d = devices[i];
@@ -216,7 +430,9 @@
         sel.appendChild(opt);
       }
       sel.value = cur;
-      if (window.CustomSelect) window.CustomSelect.syncLabel(sel);
+      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
+        window.CustomSelect.syncLabel(sel);
+      }
     });
   }
 
@@ -224,9 +440,12 @@
     var list = _$('scoutDbList');
     if (!list) return;
     var store = window.ScoutStore.get();
-    var visible = _databases.filter(function (db) {
-      return store.unloadedPaths.indexOf(db.path) === -1;
-    });
+    var visible = [];
+    for (var k = 0; k < _databases.length; k++) {
+      if (!_hasPath(store.unloadedPaths, _databases[k].path)) {
+        visible.push(_databases[k]);
+      }
+    }
 
     if (!visible.length) {
       list.innerHTML = '<div class="scout-empty-hint">No collections yet.<br>Click + to create one.</div>';
@@ -236,22 +455,30 @@
     var html = '';
     for (var i = 0; i < visible.length; i++) {
       var db = visible[i];
-      var isSel = store.selectedDatabases.indexOf(db.path) !== -1;
-      var isExp = !!_expandedDbs[db.path];
+      var dbKey = _normPath(db.path);
+      var isSel = _hasPath(store.selectedDatabases, db.path);
+      var isExp = !!_expandedDbs[dbKey];
       var name = window.ScoutStore.getDisplayName(db);
       var needsUpgrade = db.schemaStatus === 'needs_upgrade';
       var unsupported = db.schemaStatus === 'unsupported_newer';
       var pEsc = _esc(db.path);
+      var nameEsc = _esc(name);
+      var rawNameEsc = _esc(db.name || name);
+      var vidCount = _esc(String(Number(db.videoCount) || 0));
+      var scnCount = _esc(String(Number(db.sceneCount) || 0));
 
-      html += '<div class="scout-db-item' + (isSel ? ' selected' : '') + '">';
+      html += '<div class="scout-db-item' + (isSel ? ' selected' : '') + (isExp ? ' expanded' : '') + '">';
       html += '  <div class="scout-db-row">';
-      html += '    <label class="custom-checkbox"><input type="checkbox"' + (isSel ? ' checked' : '') + (needsUpgrade || unsupported ? ' disabled' : '') + ' data-action="toggle-db" data-path="' + pEsc + '"><span class="checkmark"></span></label>';
-      html += '    <span class="scout-db-name" title="' + _esc(name) + '" data-action="expand-db" data-path="' + pEsc + '">' + _esc(name) + '</span>';
-      html += '    <button type="button" class="scout-icon-btn" title="Rename" data-action="rename-db" data-path="' + pEsc + '">&#9998;</button>';
-      html += '    <button type="button" class="scout-icon-btn" title="Delete collection" data-action="delete-db" data-path="' + pEsc + '" data-name="' + _esc(db.name) + '">&#10005;</button>';
+      html += '    <label class="custom-checkbox"><input type="checkbox"' + (isSel ? ' checked' : '') + (needsUpgrade || unsupported ? ' disabled' : '') + ' data-action="toggle-db" data-path="' + pEsc + '" aria-label="Select ' + nameEsc + '"><span class="checkmark"></span></label>';
+      html += '    <button type="button" class="scout-db-expand-btn" title="' + nameEsc + '" aria-expanded="' + (isExp ? 'true' : 'false') + '" data-action="expand-db" data-path="' + pEsc + '">';
+      html += '      <svg class="icon scout-db-caret"><use href="#icon-chevron-right"/></svg>';
+      html += '      <span class="scout-db-name">' + nameEsc + '</span>';
+      html += '    </button>';
+      html += '    <button type="button" class="scout-icon-btn" title="Rename collection" aria-label="Rename ' + nameEsc + '" data-action="rename-db" data-path="' + pEsc + '"><svg class="icon"><use href="#icon-scout-pencil"/></svg></button>';
+      html += '    <button type="button" class="scout-icon-btn" title="Delete collection" aria-label="Delete ' + nameEsc + '" data-action="delete-db" data-path="' + pEsc + '" data-name="' + rawNameEsc + '"><svg class="icon"><use href="#icon-x"/></svg></button>';
       html += '  </div>';
       html += '  <div class="scout-db-meta">';
-      html += '    <span>' + (db.videoCount || 0) + ' vids &middot; ' + (db.sceneCount || 0) + ' scenes</span>';
+      html += '    <span>' + vidCount + ' vids &middot; ' + scnCount + ' scenes</span>';
       if (needsUpgrade) {
         html += '    <button type="button" class="scout-db-badge-warn" data-action="upgrade-db" data-path="' + pEsc + '">Upgrade</button>';
       } else if (unsupported) {
@@ -260,7 +487,7 @@
       html += '  </div>';
 
       if (isExp) {
-        var vids = _videosByDb[db.path];
+        var vids = _videosByDb[dbKey];
         html += '  <div class="scout-db-videos">';
         if (!vids) {
           html += '    <div class="scout-empty-hint">Loading videos...</div>';
@@ -271,10 +498,14 @@
             var v = vids[j];
             var hidden = window.ScoutStore.isVideoHidden(v.filepath);
             var vpEsc = _esc(v.filepath);
+            var vnEsc = _esc(v.name || _basename(v.filepath));
+            var vidIdEsc = _esc(String(v.id));
+            var eyeIcon = hidden ? '#icon-scout-eye-slash' : '#icon-scout-eye';
+            var eyeTitle = hidden ? 'Show in search' : 'Hide from search';
             html += '    <div class="scout-video-row' + (hidden ? ' hidden-video' : '') + '">';
-            html += '      <span class="scout-video-name" title="' + vpEsc + '">' + _esc(v.name || _basename(v.filepath)) + '</span>';
-            html += '      <button type="button" class="scout-icon-btn" title="' + (hidden ? 'Show in search' : 'Hide from search') + '" data-action="hide-video" data-path="' + vpEsc + '">' + (hidden ? '&#9675;' : '&#9679;') + '</button>';
-            html += '      <button type="button" class="scout-icon-btn" title="Remove video" data-action="delete-video" data-path="' + pEsc + '" data-vid-id="' + v.id + '">&#10005;</button>';
+            html += '      <span class="scout-video-name" title="' + vpEsc + '">' + vnEsc + '</span>';
+            html += '      <button type="button" class="scout-icon-btn" title="' + eyeTitle + '" aria-label="' + eyeTitle + ' ' + vnEsc + '" data-action="hide-video" data-path="' + vpEsc + '"><svg class="icon"><use href="' + eyeIcon + '"/></svg></button>';
+            html += '      <button type="button" class="scout-icon-btn" title="Remove video" aria-label="Remove ' + vnEsc + '" data-action="delete-video" data-path="' + pEsc + '" data-vid-id="' + vidIdEsc + '"><svg class="icon"><use href="#icon-x"/></svg></button>';
             html += '    </div>';
           }
         }
@@ -285,10 +516,29 @@
     list.innerHTML = html;
   }
 
+  function _updateGridTightClass(grid) {
+    if (!grid) return;
+    var first = grid.querySelector('.clip-wrapper');
+    var cardW = 0;
+    if (first && first.offsetWidth > 0) {
+      cardW = first.offsetWidth;
+    } else if (grid.clientWidth > 0) {
+      var cols = window.ScoutStore.get().settings.gridCols || 0;
+      if (cols > 0) {
+        cardW = (grid.clientWidth - (cols - 1) * 8) / cols;
+      } else {
+        var estCols = Math.max(1, Math.floor((grid.clientWidth + 8) / 148));
+        cardW = (grid.clientWidth - (estCols - 1) * 8) / estCols;
+      }
+    }
+    grid.classList.toggle('scout-grid-tight', cardW > 0 && cardW <= 145);
+  }
+
   function _applyGridCols(grid) {
     if (!grid) return;
     var cols = window.ScoutStore.get().settings.gridCols || 0;
     grid.style.gridTemplateColumns = cols > 0 ? ('repeat(' + cols + ', minmax(0, 1fr))') : '';
+    _updateGridTightClass(grid);
   }
 
   function _hitStartSec(h) {
@@ -309,9 +559,6 @@
     return 0;
   }
 
-  var _hoverVideo = null;
-  var _hoverTimer = null;
-
   function _stopHoverPreview() {
     if (_hoverTimer) { clearTimeout(_hoverTimer); _hoverTimer = null; }
     if (_hoverVideo) {
@@ -330,7 +577,12 @@
     if (!card || !hit || !hit.videoPath) return;
     var startS = _hitStartSec(hit);
     var endS = _hitEndSec(hit);
+    var speed = (window.App && window.App.settings && window.App.settings.gridPreviewSpeed)
+      ? Number(window.App.settings.gridPreviewSpeed)
+      : 1.0;
+    if (isNaN(speed) || speed <= 0) speed = 1.0;
     _hoverTimer = setTimeout(function () {
+      if (!card.parentNode) return;
       var v = document.createElement('video');
       v.className = 'scout-hover-video';
       v.muted = true;
@@ -338,9 +590,10 @@
       v.preload = 'metadata';
       v.onloadedmetadata = function () {
         try {
+          v.playbackRate = speed;
           v.currentTime = startS;
           var p = v.play();
-          if (p && p.catch) p.catch(function () {});
+          if (p && typeof p['catch'] === 'function') p['catch'](function () {});
         } catch (e) {}
       };
       v.ontimeupdate = function () {
@@ -348,48 +601,105 @@
           try { v.currentTime = startS; } catch (e) {}
         }
       };
-      v.src = window.FileSystem && window.FileSystem.fileUrl
-        ? window.FileSystem.fileUrl(hit.videoPath)
-        : ('file:///' + String(hit.videoPath).replace(/\\/g, '/').replace(/^\/+/, ''));
+      v.src = _fileUrl(hit.videoPath);
       card.appendChild(v);
       _hoverVideo = v;
     }, 180);
   }
 
   function _buildHitCardHtml(h, i, containerId) {
+    var safeGrid = containerId === 'scoutFlowResultsGrid' ? 'scoutFlowResultsGrid' : 'scoutResultsGrid';
     var id = _hitId(h);
     var sel = !!_selectedIds[id];
-    var thumb = _thumbDataUrl(h.thumbnailB64) || h._fallbackThumb || '';
-    var scorePct = typeof h.score === 'number' ? Math.round(h.score * 100) + '%' : '';
-    if (h.scoreKind === 'hybrid' && typeof h.textScore === 'number' && typeof h.imageScore === 'number') {
-      scorePct += ' (T:' + Math.round(h.textScore * 100) + ' I:' + Math.round(h.imageScore * 100) + ')';
+    var thumb = _safeThumbSrc(_thumbDataUrl(h.thumbnailB64)) || _safeThumbSrc(h._fallbackThumb);
+    var scoreHtml = '';
+    if (typeof h.score === 'number') {
+      scoreHtml = _esc(Math.round(h.score * 100) + '%');
+      if (h.scoreKind === 'hybrid' && typeof h.textScore === 'number' && typeof h.imageScore === 'number') {
+        scoreHtml += '<span class="scout-score-detail">' + _esc(' (T:' + Math.round(h.textScore * 100) + ' I:' + Math.round(h.imageScore * 100) + ')') + '</span>';
+      }
     }
     var timeLbl = _fmtTime(_hitStartSec(h)) + ' - ' + _fmtTime(_hitEndSec(h));
+    var showTime = !(window.App && window.App.settings && window.App.settings.showClipTimestamps === false);
 
-    var html = '<div class="clip-wrapper' + (sel ? ' selected' : '') + '" data-hit-idx="' + i + '" data-grid="' + containerId + '"';
-    html += ' onclick="ScoutPanel.onHitClick(event, ' + i + ', \'' + containerId + '\')"';
-    html += ' onmouseenter="ScoutPanel.onHitEnter(this, ' + i + ', \'' + containerId + '\')"';
+    var html = '<div class="clip-wrapper' + (sel ? ' selected' : '') + '" tabindex="0" data-hit-idx="' + i + '" data-grid="' + safeGrid + '"';
+    html += ' onclick="ScoutPanel.onHitClick(event, ' + i + ', \'' + safeGrid + '\')"';
+    html += ' onkeydown="ScoutPanel.onHitKeyDown(event, ' + i + ', \'' + safeGrid + '\')"';
+    html += ' onmouseenter="ScoutPanel.onHitEnter(this, ' + i + ', \'' + safeGrid + '\')"';
     html += ' onmouseleave="ScoutPanel.onHitLeave()"';
-    html += ' oncontextmenu="ScoutPanel.onHitContext(event, ' + i + ', \'' + containerId + '\')">';
+    html += ' oncontextmenu="ScoutPanel.onHitContext(event, ' + i + ', \'' + safeGrid + '\')">';
     if (thumb) {
       html += '  <img class="clip-thumb" src="' + thumb + '" loading="lazy" alt="">';
     } else {
-      html += '  <img class="clip-thumb" data-fallback-idx="' + i + '" src="" alt="" style="background:#141419">';
+      html += '  <div class="scout-thumb-placeholder" data-fallback-idx="' + i + '"><svg class="icon"><use href="#icon-video"/></svg></div>';
     }
-    if (scorePct) html += '  <span class="scout-hit-score">' + scorePct + '</span>';
-    html += '  <div class="clip-overlay">' + _esc(timeLbl) + '</div>';
+    if (scoreHtml) html += '  <span class="scout-hit-score">' + scoreHtml + '</span>';
+    html += '  <div class="clip-overlay"' + (showTime ? '' : ' style="display:none"') + '><span class="clip-time">' + _esc(timeLbl) + '</span></div>';
     html += '  <div class="clip-selection"></div>';
-    html += '  <button type="button" class="scout-hit-import-btn" onclick="event.stopPropagation();ScoutPanel.importSingleHit(' + i + ', \'' + containerId + '\')">Import</button>';
+    html += '  <button type="button" class="scout-hit-import-btn" onclick="event.stopPropagation();ScoutPanel.importSingleHit(' + i + ', \'' + safeGrid + '\')">Import</button>';
     html += '</div>';
     return html;
   }
 
-  function _renderHitsGrid(hits, containerId) {
+  function _hydrateMissingThumbnails(grid, hits, startIdx, endIdx, seq, isFlow) {
+    if (!grid || !hits || !window.ScoutHandler || !window.ScoutHandler.extractThumbnailMemory) return;
+    var missingDbs = {};
+    for (var k = startIdx; k < endIdx; k++) {
+      var h = hits[k];
+      if (!h || h.thumbnailB64 || h._fallbackThumb || h._fallbackRequested) continue;
+      h._fallbackRequested = true;
+      var resolvedDbs = _resolveDbPathsForHit(h);
+      for (var r = 0; r < resolvedDbs.length; r++) {
+        missingDbs[_normPath(resolvedDbs[r])] = resolvedDbs[r];
+      }
+      (function (idx, hit) {
+        window.ScoutHandler.extractThumbnailMemory(hit.videoPath, _hitStartSec(hit), function (err, dataUrl) {
+          if (err || !dataUrl) return;
+          var activeSeq = isFlow ? _flowSearchSeq : _searchSeq;
+          if (activeSeq !== seq) return;
+          var safe = _safeThumbSrc(dataUrl);
+          if (!safe) return;
+          hit._fallbackThumb = safe;
+          var ph = grid.querySelector('[data-fallback-idx="' + idx + '"]');
+          if (ph && ph.parentNode) {
+            var img = document.createElement('img');
+            img.className = 'clip-thumb';
+            img.src = safe;
+            img.alt = '';
+            ph.parentNode.replaceChild(img, ph);
+          }
+        });
+      })(k, h);
+    }
+
+    if (!window.ScoutHandler.generateThumbnails) return;
+    var dbKeys = Object.keys(missingDbs);
+    for (var d = 0; d < dbKeys.length; d++) {
+      var normKey = dbKeys[d];
+      var fullDbPath = missingDbs[normKey];
+      if (_backfilledDbs[normKey]) continue;
+      if (_indexingDbPath && _samePath(_indexingDbPath, fullDbPath)) continue;
+      _backfilledDbs[normKey] = true;
+      window.ScoutHandler.generateThumbnails(fullDbPath, { missingOnly: true, trackActive: false }, function (err) {
+        if (err) _logErr('backfillThumbs', err);
+      });
+    }
+  }
+
+  function _getScrollContainerForGrid(containerId) {
+    return _$(containerId === 'scoutFlowResultsGrid' ? 'scoutFlowResultsScroll' : 'scoutResultsScroll');
+  }
+
+  function _renderHitsGrid(hits, containerId, seq) {
     var grid = _$(containerId);
     if (!grid) return;
-    _applyGridCols(grid);
+    var isFlow = containerId === 'scoutFlowResultsGrid';
+    var scroller = _getScrollContainerForGrid(containerId);
+    if (scroller) scroller.scrollTop = 0;
+
     if (!hits || !hits.length) {
       grid.innerHTML = '<div class="scout-empty-hint" style="grid-column:1/-1;padding:24px">No matching scenes found.</div>';
+      _applyGridCols(grid);
       return;
     }
 
@@ -400,103 +710,115 @@
       html += _buildHitCardHtml(hits[i], i, containerId);
     }
     grid.innerHTML = html;
+    _applyGridCols(grid);
 
-    // Progressive scroll-append for large result sets (>60) to keep Chromium 61 60fps
     grid._scoutRendered = rendered;
     grid._scoutHits = hits;
-    if (!grid._scoutScrollBound) {
-      grid._scoutScrollBound = true;
-      grid.addEventListener('scroll', function () {
-        if (!grid._scoutHits || grid._scoutRendered >= grid._scoutHits.length) return;
-        if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 240) {
-          var nextEnd = Math.min(grid._scoutHits.length, grid._scoutRendered + 40);
+    grid._scoutSeq = seq;
+    grid._scoutIsFlow = isFlow;
+
+    var scrollTarget = scroller || grid;
+    if (!scrollTarget._scoutScrollBound) {
+      scrollTarget._scoutScrollBound = true;
+      scrollTarget.addEventListener('scroll', function () {
+        var g = _$(containerId);
+        if (!g || !g._scoutHits || g._scoutRendered >= g._scoutHits.length) return;
+        if (scrollTarget.scrollTop + scrollTarget.clientHeight >= scrollTarget.scrollHeight - 240) {
+          var prevEnd = g._scoutRendered;
+          var nextEnd = Math.min(g._scoutHits.length, prevEnd + 40);
           var chunk = '';
-          for (var j = grid._scoutRendered; j < nextEnd; j++) {
-            chunk += _buildHitCardHtml(grid._scoutHits[j], j, containerId);
+          for (var j = prevEnd; j < nextEnd; j++) {
+            chunk += _buildHitCardHtml(g._scoutHits[j], j, containerId);
           }
-          grid.insertAdjacentHTML('beforeend', chunk);
-          grid._scoutRendered = nextEnd;
+          g.insertAdjacentHTML('beforeend', chunk);
+          g._scoutRendered = nextEnd;
+          _hydrateMissingThumbnails(g, g._scoutHits, prevEnd, nextEnd, g._scoutSeq, g._scoutIsFlow);
         }
       });
     }
 
-    // Trigger fallback ffmpeg thumbnails for any hits missing thumbnailB64
-    var missingDbs = {};
-    for (var k = 0; k < hits.length; k++) {
-      if (!hits[k].thumbnailB64) {
-        (function (idx, hit) {
-          if (hit.database) missingDbs[hit.database] = true;
-          window.ScoutHandler.extractThumbnailMemory(hit.videoPath, hit.startSec).then(function (dataUrl) {
-            if (!dataUrl) return;
-            hit._fallbackThumb = dataUrl;
-            var img = grid.querySelector('img[data-fallback-idx="' + idx + '"]');
-            if (img) img.src = dataUrl;
-          });
-        })(k, hits[k]);
-      }
-    }
-
-    // Background thumbnail backfill once per database per session
-    var dbKeys = Object.keys(missingDbs);
-    for (var d = 0; d < dbKeys.length; d++) {
-      var dbKey = dbKeys[d];
-      if (!_backfilledDbs[dbKey]) {
-        _backfilledDbs[dbKey] = true;
-        window.ScoutHandler.generateThumbnails(dbKey, { missingOnly: true }).catch(function (e) {
-          _logErr('backfillThumbs', e);
-        });
-      }
-    }
+    _hydrateMissingThumbnails(grid, hits, 0, rendered, seq, isFlow);
   }
 
   function _getHitsForGrid(gridId) {
     return gridId === 'scoutFlowResultsGrid' ? _flowResults : _results;
   }
 
+  function _openMissingModalForHit(hit) {
+    _missingHit = hit;
+    var mp = _$('scoutMissingFilePath');
+    if (mp) mp.textContent = hit.videoPath || '';
+    var modal = _$('scoutMissingFileModal');
+    if (modal) modal.style.display = 'flex';
+  }
+
   function _importHitsToNLE(hitsList, mode) {
     if (!hitsList || !hitsList.length) return;
     if (!window.__adobe_cep__ || !window.__adobe_cep__.evalScript) {
-      _toast('AE / Premiere bridge unavailable outside host app.', 'error');
+      _toast('Host bridge unavailable outside After Effects / Premiere.', 'error');
       return;
     }
 
-    // Check first hit existence
-    if (window.FileSystem && window.FileSystem.fileExists && !window.FileSystem.fileExists(hitsList[0].videoPath)) {
-      _missingHit = hitsList[0];
-      var mp = _$('scoutMissingFilePath');
-      if (mp) mp.textContent = _missingHit.videoPath;
-      var modal = _$('scoutMissingFileModal');
-      if (modal) modal.style.display = 'flex';
-      return;
+    if (window.FileSystem && typeof window.FileSystem.fileExists === 'function') {
+      var missing = [];
+      for (var m = 0; m < hitsList.length; m++) {
+        if (!hitsList[m].videoPath || !window.FileSystem.fileExists(hitsList[m].videoPath)) {
+          missing.push(hitsList[m]);
+        }
+      }
+      if (missing.length > 0) {
+        if (hitsList.length > 1) {
+          _toast(missing.length + ' of ' + hitsList.length + ' selected clip(s) missing on disk: ' + _basename(missing[0].videoPath), 'error');
+        }
+        _openMissingModalForHit(missing[0]);
+        return;
+      }
     }
 
     var autoScale = (window.App && window.App.settings && window.App.settings.autoScale !== false);
-    var clips = hitsList.map(function (h) {
+    var clips = [];
+    for (var i = 0; i < hitsList.length; i++) {
+      var h = hitsList[i];
       var sIn = _hitStartSec(h);
       var sOut = _hitEndSec(h);
-      return {
-        filePath: h.videoPath,
-        layerName: _basename(h.videoPath).replace(/\.[^.]+$/, '') + '_s' + (h.sceneIndex || 0),
+      var rawName = _basename(h.videoPath).replace(/\.[^.]+$/, '') + '_s' + (h.sceneIndex || 0);
+      clips.push({
+        filePath: 'amverge_uri:' + encodeURIComponent(h.videoPath),
+        layerName: 'amverge_uri:' + encodeURIComponent(rawName),
         sourceIn: sIn,
         sourceDuration: Math.max(0.05, sOut - sIn)
-      };
-    });
+      });
+    }
+
     var payload = JSON.stringify({
       mode: mode || 'playhead',
       autoScale: autoScale,
       clips: clips
     });
-    window.__adobe_cep__.evalScript('importScenesBatchToAE(' + JSON.stringify(payload) + ')', function (res) {
+    var safeArg = JSON.stringify(payload)
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+
+    window.__adobe_cep__.evalScript('importScenesBatchToAE(' + safeArg + ')', function (res) {
+      if (!res || res === 'EvalScript error.') {
+        _logErr('batchImport', res || 'Empty response from host');
+        _toast('Import failed: ' + (res || 'No response from host.'), 'error');
+        return;
+      }
+      var parsed = null;
       try {
-        var parsed = JSON.parse(res || '{}');
-        if (parsed && (parsed.ok === false || parsed.success === false)) {
-          _toast(parsed.message || 'Import failed', 'error');
-          return;
-        }
+        parsed = JSON.parse(res);
       } catch (e) {
         _logErr('batchImport', e);
+        _toast('Import failed: invalid host response.', 'error');
+        return;
       }
-      _toast('Imported ' + clips.length + ' clip' + (clips.length > 1 ? 's' : '') + ' to timeline.', 'success');
+      if (!parsed || parsed.ok === false || parsed.success === false) {
+        _toast((parsed && parsed.message) || 'Import failed.', 'error');
+        return;
+      }
+      var count = typeof parsed.imported === 'number' ? parsed.imported : clips.length;
+      _toast('Imported ' + count + ' clip' + (count === 1 ? '' : 's') + ' to ' + _getHostShort() + '.', 'success');
     });
   }
 
@@ -506,14 +828,31 @@
     return st === 'ready';
   }
 
+  function _getReadyVisibleDbs() {
+    var store = window.ScoutStore.get();
+    var out = [];
+    for (var i = 0; i < _databases.length; i++) {
+      var db = _databases[i];
+      if (_isDbReady(db) && !_hasPath(store.unloadedPaths, db.path)) {
+        out.push(db);
+      }
+    }
+    return out;
+  }
+
   function _ensureSelectedDbs(thenFn) {
     var store = window.ScoutStore.get();
-    var ready = _databases.filter(function (db) {
-      return _isDbReady(db) && store.unloadedPaths.indexOf(db.path) === -1;
-    });
-    var active = store.selectedDatabases.filter(function (p) {
-      return ready.some(function (db) { return db.path === p; });
-    });
+    var ready = _getReadyVisibleDbs();
+    var active = [];
+    for (var i = 0; i < store.selectedDatabases.length; i++) {
+      var selPath = store.selectedDatabases[i];
+      for (var j = 0; j < ready.length; j++) {
+        if (_samePath(ready[j].path, selPath)) {
+          active.push(ready[j].path);
+          break;
+        }
+      }
+    }
     if (active.length > 0) {
       thenFn(active);
       return;
@@ -522,17 +861,92 @@
       _toast('Create a collection and index at least one video first.', 'error');
       return;
     }
-    // Open DB picker prompt
     _pendingActionAfterDbPrompt = thenFn;
     var list = _$('scoutDbPromptList');
     if (list) {
-      list.innerHTML = ready.map(function (db) {
-        var pEsc = _esc(db.path);
-        return '<label class="scout-pop-check"><span class="custom-checkbox"><input type="checkbox" value="' + pEsc + '" checked><span class="checkmark"></span></span><span>' + _esc(window.ScoutStore.getDisplayName(db)) + '</span></label>';
-      }).join('');
+      var html = '';
+      for (var k = 0; k < ready.length; k++) {
+        var pEsc = _esc(ready[k].path);
+        html += '<label class="scout-pop-check"><span class="custom-checkbox"><input type="checkbox" value="' + pEsc + '" checked><span class="checkmark"></span></span><span>' + _esc(window.ScoutStore.getDisplayName(ready[k])) + '</span></label>';
+      }
+      list.innerHTML = html;
     }
     var modal = _$('scoutDbPromptModal');
     if (modal) modal.style.display = 'flex';
+  }
+
+  function _discardUnfinishedVideos(dbPath, done) {
+    if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.listVideos || !window.ScoutHandler.deleteVideo) {
+      if (done) done();
+      return;
+    }
+    window.ScoutHandler.listVideos(dbPath, function (err, vids) {
+      if (err || !vids || !vids.length) {
+        if (done) done();
+        return;
+      }
+      var unfinished = [];
+      for (var i = 0; i < vids.length; i++) {
+        if (vids[i] && vids[i].status === 'indexing' && vids[i].id != null) {
+          unfinished.push(vids[i].id);
+        }
+      }
+      if (!unfinished.length) {
+        if (done) done();
+        return;
+      }
+      var idx = 0;
+      function nextDel() {
+        if (idx >= unfinished.length) {
+          if (done) done();
+          return;
+        }
+        window.ScoutHandler.deleteVideo(dbPath, unfinished[idx++], function () {
+          nextDel();
+        });
+      }
+      nextDel();
+    });
+  }
+
+  function _drainUpgradeQueue() {
+    if (_upgrading) return;
+    if (!_upgradeQueue.length) {
+      if (_upgradeSucceededAny) {
+        _upgradeSucceededAny = false;
+        window.ScoutPanel.refreshDatabases();
+      }
+      return;
+    }
+    _upgrading = true;
+    var dbPath = _upgradeQueue.shift();
+    var appS = (window.App && window.App.settings) || {};
+    var backup = appS.scoutBackupBeforeUpgrade !== false;
+    window.ScoutHandler.upgradeDatabase(dbPath, backup, function (err) {
+      _upgrading = false;
+      if (err) {
+        _logErr('autoUpgrade', err);
+      } else {
+        _upgradeSucceededAny = true;
+      }
+      _drainUpgradeQueue();
+    });
+  }
+
+  function _enqueueAutoUpgrades(dbs) {
+    var appS = (window.App && window.App.settings) || {};
+    if (!appS.scoutAutoUpgradeDatabases) return;
+    var added = false;
+    for (var i = 0; i < dbs.length; i++) {
+      var db = dbs[i];
+      if (!db || !db.path || db.schemaStatus !== 'needs_upgrade') continue;
+      var key = _normPath(db.path);
+      if (_upgradeAttempted[key]) continue;
+      _upgradeAttempted[key] = true;
+      _upgradeQueue.push(db.path);
+      added = true;
+    }
+    if (added) _drainUpgradeQueue();
   }
 
   function _initSplitter() {
@@ -546,6 +960,7 @@
       e.preventDefault();
       var rect = viewEl.getBoundingClientRect();
       function onMove(ev) {
+        if (!rect.height) return;
         var pct = ((ev.clientY - rect.top) / rect.height) * 100;
         pct = Math.max(25, Math.min(75, pct));
         topEl.style.height = pct + '%';
@@ -560,42 +975,165 @@
     });
   }
 
-  var LOGO_COLOR_TO_ACCENT = {
-    '#7CF2EE': 'ss-logo-light', '#78ECE7': 'ss-logo-light',
-    '#4BD1D4': 'ss-logo-base', '#56B7B7': 'ss-logo-mid',
-    '#26A4A4': 'ss-logo-dark', '#129B9B': 'ss-logo-deep',
-    '#FCC18A': 'ss-logo-white-light', '#F7BA7D': 'ss-logo-white-light',
-    '#F5A656': 'ss-logo-white-base', '#FD983F': 'ss-logo-white-base', '#FA8F49': 'ss-logo-white-base',
-    '#FB8B39': 'ss-logo-white-mid', '#FB8935': 'ss-logo-white-mid', '#FB7B1E': 'ss-logo-white-mid',
-    '#F56E1B': 'ss-logo-white-dark', '#FA6E07': 'ss-logo-white-dark', '#FA6D05': 'ss-logo-white-dark', '#F76610': 'ss-logo-white-dark',
-    '#F86306': 'ss-logo-white-deep', '#F45908': 'ss-logo-white-deep'
-  };
-
   function _mountLogo() {
     var el = _$('scoutHeroLogo');
-    if (!el || el.innerHTML.trim()) return;
+    if (!el || _logoMounted || _logoLoading) return;
+    _logoLoading = true;
+    _syncLogoPalette();
     try {
       var xhr = new XMLHttpRequest();
-      xhr.open('GET', './assets/Scene_Scout_logo_full.svg', false);
-      xhr.send(null);
-      if (xhr.status === 0 || xhr.status === 200) {
-        var svg = xhr.responseText || '';
-        svg = svg.replace(/<path fill="#FFFFFF"[^>]*>\s*<\/path>/i, '');
-        svg = svg.replace(/fill="#FFFFFF"/gi, 'fill="none"');
-        svg = svg.replace(/<svg([^>]*?)>/i, function (_m, attrs) {
-          var cleaned = attrs
-            .replace(/\s(width|height|x|y|enable-background)="[^"]*"/gi, '')
-            .replace(/viewBox="[^"]*"/i, 'viewBox="40 300 1145 460"');
-          return '<svg' + cleaned + ' class="scene-scout-logo-svg" aria-hidden="true">';
-        });
-        for (var hex in LOGO_COLOR_TO_ACCENT) {
-          if (LOGO_COLOR_TO_ACCENT.hasOwnProperty(hex)) {
-            svg = svg.replace(new RegExp('fill="' + hex + '"', 'gi'), 'class="' + LOGO_COLOR_TO_ACCENT[hex] + '"');
+      xhr.open('GET', './assets/Scene_Scout_logo_full.svg', true);
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        _logoLoading = false;
+        if (xhr.status === 0 || xhr.status === 200) {
+          var svg = xhr.responseText || '';
+          if (!svg) return;
+          svg = svg.replace(/<path\s+fill="#FFFFFF"[^>]*(?:\/>|>\s*<\/path>)/i, '');
+          svg = svg.replace(/fill="#FFFFFF"/gi, 'fill="none"');
+          svg = svg.replace(/<svg([^>]*?)>/i, function (_m, attrs) {
+            var cleaned = attrs
+              .replace(/\s(width|height|x|y|enable-background)="[^"]*"/gi, '')
+              .replace(/viewBox="[^"]*"/i, 'viewBox="40 300 1145 460"');
+            return '<svg' + cleaned + ' class="scene-scout-logo-svg" aria-hidden="true">';
+          });
+          for (var hex in LOGO_COLOR_TO_ACCENT) {
+            if (LOGO_COLOR_TO_ACCENT.hasOwnProperty(hex)) {
+              svg = svg.replace(new RegExp('fill="' + hex + '"', 'gi'), 'class="' + LOGO_COLOR_TO_ACCENT[hex] + '"');
+            }
           }
+          el.innerHTML = svg;
+          _logoMounted = true;
+          _syncLogoPalette();
         }
-        el.innerHTML = svg;
+      };
+      xhr.send(null);
+    } catch (e) {
+      _logoLoading = false;
+      _logErr('mountLogo', e);
+    }
+  }
+
+  function _cleanupTempPastedImage(filePath) {
+    if (!filePath || !window.FileSystem || !window.FileSystem.fs) return;
+    try {
+      if (window.FileSystem.fs.existsSync(filePath)) {
+        window.FileSystem.fs.unlinkSync(filePath);
       }
-    } catch (e) { }
+    } catch (e) {}
+  }
+
+  function _cleanupAllPastedTempFiles() {
+    for (var i = 0; i < _pastedTempFiles.length; i++) {
+      _cleanupTempPastedImage(_pastedTempFiles[i]);
+    }
+    _pastedTempFiles = [];
+  }
+
+  function _prunePasteDir(dir) {
+    if (!window.FileSystem || !window.FileSystem.fs || !window.FileSystem.path) return;
+    var fs = window.FileSystem.fs;
+    var pathMod = window.FileSystem.path;
+    var names;
+    try { names = fs.readdirSync(dir); } catch (e) { return; }
+    var files = [];
+    var total = 0;
+    for (var i = 0; i < names.length; i++) {
+      var full = pathMod.join(dir, names[i]);
+      try {
+        var st = fs.statSync(full);
+        if (st.isFile()) {
+          files.push({ path: full, size: st.size, mtime: st.mtime ? st.mtime.getTime() : 0 });
+          total += st.size;
+        }
+      } catch (e) {}
+    }
+    if (total <= MAX_PASTE_BYTES) return;
+    files.sort(function (a, b) { return a.mtime - b.mtime; });
+    for (var j = 0; j < files.length && total > MAX_PASTE_BYTES; j++) {
+      try {
+        fs.unlinkSync(files[j].path);
+        total -= files[j].size;
+      } catch (e) {}
+    }
+  }
+
+  function _startPlaceholderTimer() {
+    if (_placeholderTimer) return;
+    _placeholderTimer = setInterval(function () {
+      var page = _$('page-scout');
+      if (!page || !page.classList.contains('active')) {
+        _stopPlaceholderTimer();
+        return;
+      }
+      _placeholderIdx = (_placeholderIdx + 1) % PLACEHOLDERS.length;
+      var inp = _$('scoutSearchInput');
+      if (inp) inp.placeholder = PLACEHOLDERS[_placeholderIdx];
+    }, 5000);
+  }
+
+  function _stopPlaceholderTimer() {
+    if (_placeholderTimer) {
+      clearInterval(_placeholderTimer);
+      _placeholderTimer = null;
+    }
+  }
+
+  function _closeTopOpenModal() {
+    var modalClosers = [
+      ['scoutConfirmModal', 'closeConfirmModal'],
+      ['scoutMissingFileModal', 'closeMissingModal'],
+      ['scoutRenameDbModal', 'closeRenameModal'],
+      ['scoutDbPromptModal', 'closeDbPromptModal'],
+      ['scoutAddEpisodesModal', 'closeAddEpisodesModal'],
+      ['scoutCreateDbModal', 'closeCreateModal']
+    ];
+    for (var i = 0; i < modalClosers.length; i++) {
+      var el = _$(modalClosers[i][0]);
+      if (el && el.style.display !== 'none') {
+        window.ScoutPanel[modalClosers[i][1]]();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function _bindModalDismiss() {
+    var pairs = [
+      ['scoutCreateDbModal', 'closeCreateModal'],
+      ['scoutAddEpisodesModal', 'closeAddEpisodesModal'],
+      ['scoutDbPromptModal', 'closeDbPromptModal'],
+      ['scoutMissingFileModal', 'closeMissingModal'],
+      ['scoutRenameDbModal', 'closeRenameModal'],
+      ['scoutConfirmModal', 'closeConfirmModal']
+    ];
+    for (var i = 0; i < pairs.length; i++) {
+      (function (id, closer) {
+        var overlay = _$(id);
+        if (!overlay) return;
+        overlay.addEventListener('click', function (e) {
+          if (e.target === overlay) window.ScoutPanel[closer]();
+        });
+      })(pairs[i][0], pairs[i][1]);
+    }
+    var createInp = _$('scoutNewDbName');
+    if (createInp) {
+      createInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          window.ScoutPanel.confirmCreateDb();
+        }
+      });
+    }
+    var renameInp = _$('scoutRenameDbInput');
+    if (renameInp) {
+      renameInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          window.ScoutPanel.confirmRenameDb();
+        }
+      });
+    }
   }
 
   window.ScoutPanel = {
@@ -605,16 +1143,18 @@
       _mountLogo();
       _syncHeroState();
       _syncSettingsUI();
+      _syncHostLabels();
       _initSplitter();
-      if (window.CustomSelect) window.CustomSelect.enhanceAll();
+      _bindModalDismiss();
+      if (window.CustomSelect && typeof window.CustomSelect.enhanceAll === 'function') {
+        window.CustomSelect.enhanceAll();
+      }
 
-      // Start with Collections sidebar collapsed on narrow CEP panels
       var sb = _$('scoutSidebar');
       if (sb && window.innerWidth <= 600) {
         sb.classList.add('collapsed');
       }
 
-      // Delegated events for Collections sidebar (safe with Windows backslash paths)
       var dbList = _$('scoutDbList');
       if (dbList) {
         dbList.addEventListener('change', function (e) {
@@ -638,7 +1178,6 @@
         });
       }
 
-      // Clipboard image paste for Reference Image search
       var scoutPage = _$('page-scout');
       if (scoutPage) {
         scoutPage.addEventListener('paste', function (e) {
@@ -656,9 +1195,24 @@
             }
           }
         });
+
+        if (typeof MutationObserver === 'function') {
+          var pageObs = new MutationObserver(function () {
+            if (!scoutPage.classList.contains('active')) {
+              window.ScoutPanel.onDeactivate();
+            }
+          });
+          pageObs.observe(scoutPage, { attributes: true, attributeFilter: ['class'] });
+        }
       }
 
-      // Bind Enter key on search inputs
+      if (typeof MutationObserver === 'function') {
+        var themeObs = new MutationObserver(function () {
+          _syncLogoPalette();
+        });
+        themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
+      }
+
       var heroInput = _$('scoutHeroInput');
       if (heroInput) {
         heroInput.addEventListener('keydown', function (e) {
@@ -683,7 +1237,6 @@
         });
       }
 
-      // Close context menu / popover on outside click
       document.addEventListener('click', function (e) {
         var ctx = _$('scoutContextMenu');
         if (ctx && ctx.style.display !== 'none') ctx.style.display = 'none';
@@ -694,13 +1247,37 @@
         }
       });
 
-      // Keyboard shortcuts when Scene Scout tab is active
       document.addEventListener('keydown', function (e) {
         var page = _$('page-scout');
         if (!page || !page.classList.contains('active')) return;
+        if (e.key === 'Escape') {
+          if (_closeTopOpenModal()) {
+            e.preventDefault();
+            return;
+          }
+          var ctx = _$('scoutContextMenu');
+          if (ctx && ctx.style.display !== 'none') {
+            ctx.style.display = 'none';
+            e.preventDefault();
+            return;
+          }
+          var pop = _$('scoutSettingsPopover');
+          if (pop && pop.style.display !== 'none') {
+            pop.style.display = 'none';
+            e.preventDefault();
+            return;
+          }
+          var sidebar = _$('scoutSidebar');
+          if (sidebar && window.innerWidth <= 600 && !sidebar.classList.contains('collapsed')) {
+            sidebar.classList.add('collapsed');
+            e.preventDefault();
+            return;
+          }
+          return;
+        }
         var tag = (e.target && e.target.tagName || '').toLowerCase();
         var inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
-        if ((e.key === '/' && !inInput) || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f')) {
+        if ((e.key === '/' && !inInput) || ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'f')) {
           var sInp = _$('scoutSearchInput');
           if (sInp) {
             e.preventDefault();
@@ -712,43 +1289,63 @@
           var selKeys = Object.keys(_selectedIds);
           if (selKeys.length > 0) {
             e.preventDefault();
-            var list = selKeys.map(function (k) { return _selectedIds[k]; });
+            var list = [];
+            for (var k = 0; k < selKeys.length; k++) list.push(_selectedIds[selKeys[k]]);
             _importHitsToNLE(list, e.shiftKey ? 'span_selected' : 'playhead');
           }
         }
       });
 
-      // Ctrl + wheel over results grid adjusts column count
-      ['scoutResultsGrid', 'scoutFlowResultsGrid'].forEach(function (gid) {
-        var g = _$(gid);
-        if (!g) return;
-        g.addEventListener('wheel', function (e) {
-          if (!e.ctrlKey) return;
-          e.preventDefault();
-          var cur = window.ScoutStore.get().settings.gridCols || 3;
-          var next = e.deltaY > 0 ? Math.min(8, cur + 1) : Math.max(1, cur - 1);
-          window.ScoutStore.updateSettings({ gridCols: next });
-          _applyGridCols(_$('scoutResultsGrid'));
-          _applyGridCols(_$('scoutFlowResultsGrid'));
-        });
+      var scrollIds = ['scoutResultsScroll', 'scoutFlowResultsScroll'];
+      for (var s = 0; s < scrollIds.length; s++) {
+        (function (sid) {
+          var sc = _$(sid);
+          if (!sc) return;
+          sc.addEventListener('wheel', function (e) {
+            if (!e.ctrlKey) return;
+            e.preventDefault();
+            var cur = window.ScoutStore.get().settings.gridCols || 3;
+            var next = e.deltaY > 0 ? Math.min(8, cur + 1) : Math.max(1, cur - 1);
+            window.ScoutStore.updateSettings({ gridCols: next });
+            _applyGridCols(_$('scoutResultsGrid'));
+            _applyGridCols(_$('scoutFlowResultsGrid'));
+          });
+        })(scrollIds[s]);
+      }
+
+      window.addEventListener('resize', function () {
+        _updateGridTightClass(_$('scoutResultsGrid'));
+        _updateGridTightClass(_$('scoutFlowResultsGrid'));
       });
 
-      // Rotate placeholder every 5s
-      setInterval(function () {
-        _placeholderIdx = (_placeholderIdx + 1) % PLACEHOLDERS.length;
-        var inp = _$('scoutSearchInput');
-        if (inp) inp.placeholder = PLACEHOLDERS[_placeholderIdx];
-      }, 5000);
+      window.addEventListener('beforeunload', _cleanupAllPastedTempFiles);
 
       this.syncVisibility();
     },
 
     onActivate: function () {
       this.init();
+      _syncHeroState();
+      _syncLogoPalette();
+      _syncHostLabels();
+      _startPlaceholderTimer();
       this.refreshPackStatus();
       this.refreshDatabases();
       _populateGpuDevices();
       _syncSettingsUI();
+    },
+
+    onDeactivate: function () {
+      _stopHoverPreview();
+      _stopPlaceholderTimer();
+      var fv = _$('scoutFlowVideo');
+      if (fv && typeof fv.pause === 'function') {
+        try { fv.pause(); } catch (e) {}
+      }
+      var pop = _$('scoutSettingsPopover');
+      if (pop) pop.style.display = 'none';
+      var ctx = _$('scoutContextMenu');
+      if (ctx) ctx.style.display = 'none';
     },
 
     syncVisibility: function () {
@@ -758,6 +1355,7 @@
       if (btn) btn.style.display = enabled ? '' : 'none';
       var chk = _$('settingsEnableScout');
       if (chk) chk.checked = enabled;
+      if (!enabled) _stopPlaceholderTimer();
     },
 
     toggleEnabled: function (checked) {
@@ -769,15 +1367,16 @@
     },
 
     refreshPackStatus: function () {
-      if (!window.ScoutHandler) return;
-      window.ScoutHandler.checkPackInstalled('scout').then(function (ok) {
-        _packInstalled = ok;
+      if (!window.ScoutHandler || !window.ScoutHandler.checkPackInstalled) return;
+      window.ScoutHandler.checkPackInstalled('scout', function (err, ok) {
+        var installed = !err && !!ok;
+        _packInstalled = installed;
         var banner = _$('scoutPackBanner');
-        if (banner) banner.style.display = ok ? 'none' : '';
+        if (banner) banner.style.display = installed ? 'none' : '';
         var installBtn = _$('settingsInstallScoutBtn');
         if (installBtn) {
-          installBtn.textContent = ok ? 'Installed' : 'Install';
-          installBtn.disabled = ok;
+          installBtn.textContent = installed ? 'Installed' : 'Install';
+          installBtn.disabled = installed;
         }
       });
     },
@@ -791,8 +1390,11 @@
       window.AiInstallModal.openRuntimeJob({
         title: isMl ? 'Install TransNetV2 (AI)' : 'Install Scene Scout',
         lede: isMl
-          ? 'Install <strong>TransNetV2</strong> for AI scene boundary detection.'
-          : 'Install <strong>Scene Scout</strong> (SigLIP 2 + PyTorch + OpenCV) to search your library.',
+          ? 'Install TransNetV2 for AI scene boundary detection.'
+          : 'Install Scene Scout (SigLIP 2 + PyTorch + OpenCV) to search your library.',
+        downloadText: isMl
+          ? '~2.7 GB (TransNetV2 + PyTorch)'
+          : '~3.5 GB (SigLIP 2 + PyTorch + OpenCV)',
         note: 'Installed into the shared AMVerge Python environment.',
         job: { extras: [isMl ? 'ml' : 'scout'], gpu: true },
         onFinished: function () {
@@ -802,47 +1404,62 @@
     },
 
     refreshDatabases: function () {
-      if (!window.ScoutHandler) return;
-      window.ScoutHandler.listDatabases().then(function (dbs) {
+      if (!window.ScoutHandler || !window.ScoutHandler.listDatabases) return;
+      window.ScoutHandler.listDatabases(function (err, dbs) {
+        if (err) {
+          var errList = _$('scoutDbList');
+          if (errList) errList.innerHTML = '<div class="scout-empty-hint">' + _esc(err.message || 'Failed to load collections') + '</div>';
+          return;
+        }
         var list = (dbs || []).slice();
         var store = window.ScoutStore.get();
         var known = {};
-        for (var i = 0; i < list.length; i++) known[list[i].path] = true;
-        var extPaths = (store.externalPaths || []).filter(function (p) {
-          return p && !known[p] && store.unloadedPaths.indexOf(p) === -1;
-        });
-        var extPromises = extPaths.map(function (p) {
-          return window.ScoutHandler.databaseInfo(p).catch(function () { return null; });
-        });
-        return Promise.all(extPromises).then(function (extDbs) {
-          for (var j = 0; j < extDbs.length; j++) {
-            if (extDbs[j] && extDbs[j].path && !known[extDbs[j].path]) {
-              list.push(extDbs[j]);
-              known[extDbs[j].path] = true;
-            }
+        for (var i = 0; i < list.length; i++) {
+          known[_normPath(list[i].path)] = true;
+        }
+        var extPaths = [];
+        var rawExt = store.externalPaths || [];
+        for (var e = 0; e < rawExt.length; e++) {
+          var ep = rawExt[e];
+          if (ep && !known[_normPath(ep)] && !_hasPath(store.unloadedPaths, ep)) {
+            extPaths.push(ep);
           }
+        }
+
+        function finishList() {
           _databases = list;
-          // Auto-select first ready DB if none selected yet
           if (!store.selectedDatabases.length) {
-            var firstReady = _databases.find(function (d) { return _isDbReady(d); });
+            var firstReady = null;
+            for (var f = 0; f < _databases.length; f++) {
+              if (_isDbReady(_databases[f]) && !_hasPath(store.unloadedPaths, _databases[f].path)) {
+                firstReady = _databases[f];
+                break;
+              }
+            }
             if (firstReady) window.ScoutStore.setSelectedDatabases([firstReady.path]);
           }
           _renderDatabases();
+          _enqueueAutoUpgrades(_databases);
+        }
 
-          // Auto-upgrade legacy DBs if enabled
-          var appS = (window.App && window.App.settings) || {};
-          if (appS.scoutAutoUpgradeDatabases) {
-            var legacy = _databases.filter(function (d) { return d.schemaStatus === 'needs_upgrade'; });
-            legacy.forEach(function (d) {
-              window.ScoutHandler.upgradeDatabase(d.path, appS.scoutBackupBeforeUpgrade !== false)
-                .then(function () { window.ScoutPanel.refreshDatabases(); })
-                .catch(function (e) { _logErr('autoUpgrade', e); });
+        if (!extPaths.length || !window.ScoutHandler.databaseInfo) {
+          finishList();
+          return;
+        }
+
+        var remaining = extPaths.length;
+        for (var x = 0; x < extPaths.length; x++) {
+          (function (extPath) {
+            window.ScoutHandler.databaseInfo(extPath, function (infoErr, info) {
+              if (!infoErr && info && info.path && !known[_normPath(info.path)]) {
+                list.push(info);
+                known[_normPath(info.path)] = true;
+              }
+              remaining--;
+              if (remaining <= 0) finishList();
             });
-          }
-        });
-      }).catch(function (err) {
-        var list = _$('scoutDbList');
-        if (list) list.innerHTML = '<div class="scout-empty-hint">' + _esc(err.message) + '</div>';
+          })(extPaths[x]);
+        }
       });
     },
 
@@ -852,16 +1469,19 @@
     },
 
     showHero: function () {
+      _stopHoverPreview();
+      _clearSelectionState();
+      var fv = _$('scoutFlowVideo');
+      if (fv && typeof fv.pause === 'function') {
+        try { fv.pause(); } catch (e) {}
+      }
       window.ScoutStore.setHeroDismissed(false);
       _syncHeroState();
     },
 
     enterMode: function (mode) {
-      var store = window.ScoutStore.get();
-      var hasReady = _databases.some(function (db) {
-        return _isDbReady(db) && store.unloadedPaths.indexOf(db.path) === -1;
-      });
-      if (!hasReady) {
+      var ready = _getReadyVisibleDbs();
+      if (!ready.length) {
         _toast('Create a collection and index at least one video first.', 'error');
         return;
       }
@@ -871,7 +1491,18 @@
     },
 
     setMode: function (mode) {
-      _mode = mode === 'flow' ? 'flow' : 'search';
+      var nextMode = mode === 'flow' ? 'flow' : 'search';
+      if (nextMode !== _mode) {
+        _stopHoverPreview();
+        _clearSelectionState();
+        if (nextMode !== 'flow') {
+          var fv = _$('scoutFlowVideo');
+          if (fv && typeof fv.pause === 'function') {
+            try { fv.pause(); } catch (e) {}
+          }
+        }
+      }
+      _mode = nextMode;
       var sBtn = _$('scoutModeSearchBtn');
       var fBtn = _$('scoutModeFlowBtn');
       var sView = _$('scoutSearchView');
@@ -880,14 +1511,12 @@
       if (fBtn) fBtn.classList.toggle('active', _mode === 'flow');
       if (sView) sView.style.display = _mode === 'search' ? '' : 'none';
       if (fView) fView.style.display = _mode === 'flow' ? '' : 'none';
+      _updateGridTightClass(_$(_mode === 'flow' ? 'scoutFlowResultsGrid' : 'scoutResultsGrid'));
     },
 
     submitHeroSearch: function () {
-      var store = window.ScoutStore.get();
-      var hasReady = _databases.some(function (db) {
-        return _isDbReady(db) && store.unloadedPaths.indexOf(db.path) === -1;
-      });
-      if (!hasReady) {
+      var ready = _getReadyVisibleDbs();
+      if (!ready.length) {
         _toast('Create a collection and index at least one video first.', 'error');
         return;
       }
@@ -910,9 +1539,11 @@
       if (bar) bar.style.display = _queryImagePath ? 'flex' : 'none';
       if (hybridWrap) hybridWrap.style.display = (_queryImagePath && hasText) ? 'flex' : 'none';
       if (_queryImagePath) {
-        if (thumb) thumb.src = window.FileSystem && window.FileSystem.fileUrl ? window.FileSystem.fileUrl(_queryImagePath) : ('file:///' + String(_queryImagePath).replace(/\\/g, '/').replace(/^\/+/, ''));
+        if (thumb) thumb.src = _fileUrl(_queryImagePath);
         if (nameEl) nameEl.textContent = _basename(_queryImagePath);
         if (slider) slider.value = Math.round((window.ScoutStore.get().settings.hybridTextWeight || 0.5) * 100);
+      } else if (thumb) {
+        thumb.removeAttribute('src');
       }
       var clearBtn = _$('scoutClearSearchBtn');
       if (clearBtn) clearBtn.style.display = (hasText || _queryImagePath) ? '' : 'none';
@@ -920,16 +1551,31 @@
 
     _attachPastedImage: function (blob) {
       if (!window.FileSystem || !window.FileSystem.fs || !window.FileSystem.path || !window.FileSystem.os) return;
+      if (blob && typeof blob.size === 'number' && blob.size > MAX_PASTE_BYTES) {
+        _toast('Pasted image exceeds 50 MB limit.', 'error');
+        return;
+      }
       var reader = new FileReader();
       reader.onload = function () {
         try {
           var base64 = String(reader.result || '').split(',')[1];
           if (!base64) return;
+          var buf = _base64ToBuffer(base64);
+          if (buf.length > MAX_PASTE_BYTES) {
+            _toast('Pasted image exceeds 50 MB limit.', 'error');
+            return;
+          }
           var dir = window.FileSystem.path.join(window.FileSystem.os.tmpdir(), 'amverge_scout_query');
           window.FileSystem.createFolder(dir);
+          if (_queryImageIsTemp && _queryImagePath) {
+            _cleanupTempPastedImage(_queryImagePath);
+          }
           var outPath = window.FileSystem.path.join(dir, 'pasted_' + Date.now() + '.png');
-          window.FileSystem.fs.writeFileSync(outPath, Buffer.from(base64, 'base64'));
+          window.FileSystem.fs.writeFileSync(outPath, buf);
+          _pastedTempFiles.push(outPath);
+          _prunePasteDir(dir);
           _queryImagePath = outPath;
+          _queryImageIsTemp = true;
           window.ScoutPanel._syncRefImgUI();
           _toast('Reference image attached.', 'info');
         } catch (err) {
@@ -948,12 +1594,20 @@
         extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif']
       });
       if (!file) return;
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
       _queryImagePath = Array.isArray(file) ? file[0] : file;
+      _queryImageIsTemp = false;
       this._syncRefImgUI();
     },
 
     clearReferenceImage: function () {
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
       _queryImagePath = null;
+      _queryImageIsTemp = false;
       this._syncRefImgUI();
     },
 
@@ -963,13 +1617,18 @@
     },
 
     clearSearch: function () {
+      _searchSeq++;
+      _stopHoverPreview();
       var inp = _$('scoutSearchInput');
       if (inp) inp.value = '';
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
       _queryImagePath = null;
+      _queryImageIsTemp = false;
       this._syncRefImgUI();
       _results = [];
-      _selectedIds = {};
-      _syncSelectionUI();
+      _clearSelectionState();
       var grid = _$('scoutResultsGrid');
       if (grid) grid.innerHTML = '';
       _setStatus('', false, false);
@@ -983,13 +1642,17 @@
         this.installPack('scout');
         return;
       }
+      var refImg = _queryImagePath || null;
       _ensureSelectedDbs(function (dbs) {
+        var seq = ++_searchSeq;
+        _stopHoverPreview();
+        _clearSelectionState();
         var store = window.ScoutStore.get();
         _setStatus('', false, false);
         _showLoadingState('scoutResultsGrid', 'Searching scenes...', 'Matching against selected collections');
         window.ScoutHandler.search({
           query: query,
-          image: _queryImagePath || null,
+          image: refImg,
           textWeight: store.settings.hybridTextWeight != null ? store.settings.hybridTextWeight : 0.5,
           databases: dbs,
           excludeVideos: store.hiddenVideos,
@@ -998,21 +1661,28 @@
           hideSimilar: store.settings.hideSimilarScenes !== false,
           device: _getDevice(),
           onProgress: function (p) {
+            if (seq !== _searchSeq) return;
             if (p && p.stage === 'loading_model') {
               _showLoadingState('scoutResultsGrid', 'Loading AI model...', 'Warming up SigLIP 2 (once per session)');
             }
           }
-        }).then(function (res) {
-          _results = res.results || [];
-          _selectedIds = {};
-          _syncSelectionUI();
-          var lbl = query ? ('"' + query + '"') : _basename(_queryImagePath);
+        }, function (err, res) {
+          if (seq !== _searchSeq) return;
+          if (err) {
+            var errGrid = _$('scoutResultsGrid');
+            if (errGrid) errGrid.innerHTML = '';
+            if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
+              _setStatus('Search canceled.', false, false);
+            } else {
+              _setStatus(err.message || 'Search failed', true, false);
+            }
+            return;
+          }
+          _results = (res && res.results) || [];
+          _clearSelectionState();
+          var lbl = query ? ('"' + query + '"') : _basename(refImg);
           _setStatus(_results.length + ' result' + (_results.length === 1 ? '' : 's') + ' for ' + lbl, false, false);
-          _renderHitsGrid(_results, 'scoutResultsGrid');
-        }).catch(function (err) {
-          var grid = _$('scoutResultsGrid');
-          if (grid) grid.innerHTML = '';
-          _setStatus(err.message || 'Search failed', true, false);
+          _renderHitsGrid(_results, 'scoutResultsGrid', seq);
         });
       });
     },
@@ -1030,14 +1700,24 @@
       var nameEl = _$('scoutFlowClipName');
       var vid = _$('scoutFlowVideo');
       var ph = _$('scoutFlowPlaceholder');
-      if (nameEl) nameEl.textContent = _basename(flowObj.path);
+      if (nameEl) {
+        nameEl.textContent = _basename(flowObj.path);
+        nameEl.title = flowObj.path || '';
+      }
       if (vid) {
+        var startSec = flowObj.startMs != null ? (flowObj.startMs / 1000) : null;
+        var endSec = flowObj.endMs != null ? (flowObj.endMs / 1000) : null;
         vid.onloadedmetadata = function () {
-          if (flowObj.startMs != null) {
-            try { vid.currentTime = flowObj.startMs / 1000; } catch (e) { }
+          if (startSec != null) {
+            try { vid.currentTime = startSec; } catch (e) {}
           }
         };
-        vid.src = window.FileSystem && window.FileSystem.fileUrl ? window.FileSystem.fileUrl(flowObj.path) : ('file:///' + String(flowObj.path).replace(/\\/g, '/').replace(/^\/+/, ''));
+        vid.ontimeupdate = function () {
+          if (startSec != null && endSec != null && endSec > startSec && vid.currentTime >= endSec) {
+            try { vid.currentTime = startSec; } catch (e) {}
+          }
+        };
+        vid.src = _fileUrl(flowObj.path);
         vid.style.display = 'block';
       }
       if (ph) ph.style.display = 'none';
@@ -1055,7 +1735,11 @@
       }
       var qInp = _$('scoutFlowQueryInput');
       var query = qInp ? qInp.value.trim() : '';
+      var flowRef = _flowFrom;
       _ensureSelectedDbs(function (dbs) {
+        var seq = ++_flowSearchSeq;
+        _stopHoverPreview();
+        _clearSelectionState();
         var store = window.ScoutStore.get();
         _setStatus('', false, true);
         _showLoadingState('scoutFlowResultsGrid', 'Matching follow-up scenes...', 'Analyzing motion & visual continuity');
@@ -1066,40 +1750,46 @@
           topK: store.settings.topK || 24,
           skipEdgesMs: store.settings.skipEpisodeEdges ? 150000 : 0,
           hideSimilar: store.settings.hideSimilarScenes !== false,
-          flowFrom: _flowFrom,
+          flowFrom: flowRef,
           device: _getDevice(),
           onProgress: function (p) {
+            if (seq !== _flowSearchSeq) return;
             if (p && p.stage === 'loading_model') {
               _showLoadingState('scoutFlowResultsGrid', 'Loading AI model...', 'Warming up SigLIP 2 (once per session)');
             }
           }
-        }).then(function (res) {
-          _flowResults = res.results || [];
+        }, function (err, res) {
+          if (seq !== _flowSearchSeq) return;
+          if (err) {
+            var errGrid = _$('scoutFlowResultsGrid');
+            if (errGrid) errGrid.innerHTML = '';
+            if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
+              _setStatus('Match canceled.', false, true);
+            } else {
+              _setStatus(err.message || 'Flow search failed', true, true);
+            }
+            return;
+          }
+          _flowResults = (res && res.results) || [];
+          _clearSelectionState();
           _setStatus(_flowResults.length + ' matching scene' + (_flowResults.length === 1 ? '' : 's'), false, true);
-          _renderHitsGrid(_flowResults, 'scoutFlowResultsGrid');
-        }).catch(function (err) {
-          var grid = _$('scoutFlowResultsGrid');
-          if (grid) grid.innerHTML = '';
-          _setStatus(err.message || 'Flow search failed', true, true);
+          _renderHitsGrid(_flowResults, 'scoutFlowResultsGrid', seq);
         });
       });
     },
 
-    // --- Collection CRUD ---
     toggleDbSelect: function (dbPath) {
       window.ScoutStore.toggleSelectedDatabase(dbPath);
       _renderDatabases();
     },
 
     toggleDbExpand: function (dbPath) {
-      _expandedDbs[dbPath] = !_expandedDbs[dbPath];
+      var key = _normPath(dbPath);
+      _expandedDbs[key] = !_expandedDbs[key];
       _renderDatabases();
-      if (_expandedDbs[dbPath] && !_videosByDb[dbPath]) {
-        window.ScoutHandler.listVideos(dbPath).then(function (vids) {
-          _videosByDb[dbPath] = vids || [];
-          _renderDatabases();
-        }).catch(function () {
-          _videosByDb[dbPath] = [];
+      if (_expandedDbs[key] && !_videosByDb[key]) {
+        window.ScoutHandler.listVideos(dbPath, function (err, vids) {
+          _videosByDb[key] = err ? [] : (vids || []);
           _renderDatabases();
         });
       }
@@ -1125,7 +1815,7 @@
       }
       var inp = _$('scoutNewDbName');
       var stem = (inp && inp.value.trim() ? inp.value.trim() : 'collection').replace(/[<>:"/\\|?*]+/g, '_');
-      var root = window.ScoutHandler ? window.ScoutHandler.getRoot() : '';
+      var root = window.ScoutHandler && window.ScoutHandler.getRoot ? window.ScoutHandler.getRoot() : '';
       var full = root && window.FileSystem && window.FileSystem.path
         ? window.FileSystem.path.join(root, stem + '.scoutdb')
         : (stem + '.scoutdb');
@@ -1140,7 +1830,7 @@
       var chosen = window.FileSystem.saveFileDialog({
         title: 'Choose Scene Scout database location',
         defaultName: stem + '.scoutdb',
-        startFolder: window.ScoutHandler ? window.ScoutHandler.getRoot() : '',
+        startFolder: window.ScoutHandler && window.ScoutHandler.getRoot ? window.ScoutHandler.getRoot() : '',
         filter: 'Scene Scout Database|*.scoutdb|All files|*.*'
       });
       if (!chosen) return;
@@ -1162,15 +1852,19 @@
       if (!target) return;
       var isExternal = !!_createDbCustomPath;
       this.closeCreateModal();
-      window.ScoutHandler.createDatabase(target).then(function (db) {
+      window.ScoutHandler.createDatabase(target, function (err, db) {
+        if (err) {
+          _toast(err.message || 'Failed to create collection', 'error');
+          return;
+        }
         if (db && db.path) {
           if (isExternal) window.ScoutStore.addExternalPath(db.path);
-          window.ScoutStore.toggleSelectedDatabase(db.path);
+          if (!_hasPath(window.ScoutStore.get().selectedDatabases, db.path)) {
+            window.ScoutStore.toggleSelectedDatabase(db.path);
+          }
         }
         _toast('Created collection "' + (name || _basename(target)) + '"', 'success');
         window.ScoutPanel.refreshDatabases();
-      }).catch(function (err) {
-        _toast(err.message || 'Failed to create collection', 'error');
       });
     },
 
@@ -1179,19 +1873,62 @@
       var file = window.FileSystem.openFileDialog({ multiple: false, extensions: ['scoutdb', 'db', 'scdb'] });
       var picked = Array.isArray(file) ? file[0] : file;
       if (!picked) return;
-      window.ScoutHandler.openDatabase(picked).then(function (db) {
-        if (db && db.path) {
-          window.ScoutStore.addExternalPath(db.path);
-          window.ScoutStore.toggleSelectedDatabase(db.path);
+      var self = this;
+
+      function onOpened(dbPath) {
+        window.ScoutStore.addExternalPath(dbPath);
+        if (!_hasPath(window.ScoutStore.get().selectedDatabases, dbPath)) {
+          window.ScoutStore.toggleSelectedDatabase(dbPath);
         }
-        window.ScoutPanel.refreshDatabases();
-      }).catch(function (err) {
-        _toast(err.message || 'Could not open database', 'error');
+        self.refreshDatabases();
+      }
+
+      window.ScoutHandler.openDatabase(picked, function (err, db) {
+        if (err && err.schemaStatus === 'needs_upgrade') {
+          var appS = (window.App && window.App.settings) || {};
+          if (appS.scoutAutoUpgradeDatabases) {
+            _showProgress('Upgrading database to v4...', 50, 100);
+            window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr) {
+              _hideProgress();
+              if (upErr) {
+                _toast(upErr.message || 'Database upgrade failed', 'error');
+                return;
+              }
+              _toast('Database upgraded to v4.', 'success');
+              onOpened(picked);
+            });
+          } else {
+            self.openConfirmModal(
+              'Upgrade Collection?',
+              '"' + _basename(picked) + '" uses an older database schema. Upgrade it to v4 now?',
+              function () {
+                _showProgress('Upgrading database to v4...', 50, 100);
+                window.ScoutHandler.upgradeDatabase(picked, appS.scoutBackupBeforeUpgrade !== false, function (upErr) {
+                  _hideProgress();
+                  if (upErr) {
+                    _toast(upErr.message || 'Database upgrade failed', 'error');
+                    return;
+                  }
+                  _toast('Database upgraded to v4.', 'success');
+                  onOpened(picked);
+                });
+              },
+              'Upgrade'
+            );
+          }
+          return;
+        }
+        if (err) {
+          _toast(err.message || 'Could not open database', 'error');
+          return;
+        }
+        if (db && db.path) onOpened(db.path);
+        else self.refreshDatabases();
       });
     },
 
     renameDb: function (dbPath) {
-      var db = _databases.find(function (d) { return d.path === dbPath; });
+      var db = _findDbByPath(dbPath);
       var cur = window.ScoutStore.getDisplayName(db || { path: dbPath, name: '' });
       _renameDbPath = dbPath;
       var inp = _$('scoutRenameDbInput');
@@ -1216,13 +1953,15 @@
       this.closeRenameModal();
     },
 
-    openConfirmModal: function (title, desc, onConfirm) {
+    openConfirmModal: function (title, desc, onConfirm, actionLabel) {
       _confirmAction = onConfirm;
       var t = _$('scoutConfirmTitle');
       var d = _$('scoutConfirmDesc');
+      var b = _$('scoutConfirmActionBtn');
       var m = _$('scoutConfirmModal');
       if (t) t.textContent = title;
       if (d) d.textContent = desc;
+      if (b) b.textContent = actionLabel || 'Delete';
       if (m) m.style.display = 'flex';
     },
 
@@ -1240,27 +1979,31 @@
 
     deleteDb: function (dbPath, dbName) {
       this.openConfirmModal('Delete Collection?', 'Delete "' + dbName + '" from disk? This cannot be undone.', function () {
-        window.ScoutHandler.deleteDatabase(dbPath).then(function () {
+        window.ScoutHandler.deleteDatabase(dbPath, function (err) {
+          if (err) {
+            _toast(err.message || 'Failed to delete collection', 'error');
+            return;
+          }
           window.ScoutStore.unloadPath(dbPath);
-          delete _videosByDb[dbPath];
+          delete _videosByDb[_normPath(dbPath)];
           _toast('Deleted collection "' + dbName + '"', 'success');
           window.ScoutPanel.refreshDatabases();
-        }).catch(function (err) {
-          _toast(err.message || 'Failed to delete collection', 'error');
         });
       });
     },
 
     upgradeDb: function (dbPath) {
       var appS = (window.App && window.App.settings) || {};
+      _upgradeAttempted[_normPath(dbPath)] = true;
       _showProgress('Upgrading database to v4...', 50, 100);
-      window.ScoutHandler.upgradeDatabase(dbPath, appS.scoutBackupBeforeUpgrade !== false).then(function () {
+      window.ScoutHandler.upgradeDatabase(dbPath, appS.scoutBackupBeforeUpgrade !== false, function (err) {
         _hideProgress();
+        if (err) {
+          _toast(err.message || 'Upgrade failed', 'error');
+          return;
+        }
         _toast('Database upgraded to v4.', 'success');
         window.ScoutPanel.refreshDatabases();
-      }).catch(function (err) {
-        _hideProgress();
-        _toast(err.message || 'Upgrade failed', 'error');
       });
     },
 
@@ -1271,26 +2014,29 @@
 
     deleteVideo: function (dbPath, videoId) {
       this.openConfirmModal('Remove Video?', 'Remove this video from the collection?', function () {
-        window.ScoutHandler.deleteVideo(dbPath, videoId).then(function () {
-          delete _videosByDb[dbPath];
+        window.ScoutHandler.deleteVideo(dbPath, videoId, function (err) {
+          if (err) {
+            _toast(err.message || 'Failed to remove video', 'error');
+            return;
+          }
+          delete _videosByDb[_normPath(dbPath)];
           window.ScoutPanel.refreshDatabases();
-        }).catch(function (err) {
-          _toast(err.message || 'Failed to remove video', 'error');
         });
       });
     },
 
-    // --- Add Episodes / Indexing ---
     openAddEpisodesModal: function () {
       _addFiles = [];
       var listEl = _$('scoutAddFilesList');
       if (listEl) listEl.textContent = 'No files selected';
       var sel = _$('scoutAddDbSelect');
       if (sel) {
-        var ready = _databases.filter(function (d) { return _isDbReady(d); });
-        sel.innerHTML = ready.map(function (d) {
-          return '<option value="' + _esc(d.path) + '">' + _esc(window.ScoutStore.getDisplayName(d)) + '</option>';
-        }).join('');
+        var ready = _getReadyVisibleDbs();
+        var html = '';
+        for (var i = 0; i < ready.length; i++) {
+          html += '<option value="' + _esc(ready[i].path) + '">' + _esc(window.ScoutStore.getDisplayName(ready[i])) + '</option>';
+        }
+        sel.innerHTML = html;
         if (window.CustomSelect) {
           window.CustomSelect.enhance(sel);
           window.CustomSelect.syncLabel(sel);
@@ -1334,7 +2080,11 @@
         listEl.textContent = 'No files selected';
         return;
       }
-      var preview = _addFiles.slice(0, 40).map(function (f) { return '<div>' + _esc(_basename(f)) + '</div>'; }).join('');
+      var cap = Math.min(_addFiles.length, 40);
+      var preview = '';
+      for (var i = 0; i < cap; i++) {
+        preview += '<div>' + _esc(_basename(_addFiles[i])) + '</div>';
+      }
       if (_addFiles.length > 40) {
         preview += '<div style="opacity:0.65">...and ' + (_addFiles.length - 40) + ' more</div>';
       }
@@ -1357,11 +2107,13 @@
       this.closeAddEpisodesModal();
       var files = _addFiles.slice();
       var idx = 0;
+      _indexingDbPath = dbPath;
 
       function nextFile() {
         if (idx >= files.length) {
+          _indexingDbPath = null;
           _hideProgress();
-          delete _videosByDb[dbPath];
+          delete _videosByDb[_normPath(dbPath)];
           window.ScoutPanel.refreshDatabases();
           _toast('Finished indexing ' + files.length + ' video(s).', 'success');
           return;
@@ -1376,25 +2128,39 @@
           quality: _getQuality(),
           device: _getDevice(),
           onProgress: function (p) {
-            _showProgress(labelPrefix + (p.stage || 'indexing'), p.done || 0, p.total || 100);
+            _showProgress(labelPrefix + (p && p.stage ? p.stage : 'indexing'), (p && p.done) || 0, (p && p.total) || 100);
           }
-        }).then(function () {
+        }, function (err) {
+          if (err) {
+            _indexingDbPath = null;
+            _hideProgress();
+            delete _videosByDb[_normPath(dbPath)];
+            var isCanceled = !!(window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err));
+            if (isCanceled) {
+              _discardUnfinishedVideos(dbPath, function () {
+                window.ScoutPanel.refreshDatabases();
+              });
+            } else {
+              _toast(err.message || 'Indexing failed', 'error');
+              window.ScoutPanel.refreshDatabases();
+            }
+            return;
+          }
           nextFile();
-        }).catch(function (err) {
-          _hideProgress();
-          _toast(err.message || 'Indexing failed', 'error');
         });
       }
       nextFile();
     },
 
     cancelOperation: function () {
-      window.ScoutHandler.abort();
+      _indexingDbPath = null;
+      if (window.ScoutHandler && window.ScoutHandler.abort) {
+        window.ScoutHandler.abort();
+      }
       _hideProgress();
       _toast('Canceled.', 'info');
     },
 
-    // --- Settings Popover ---
     toggleSettingsPopover: function () {
       var pop = _$('scoutSettingsPopover');
       if (!pop) return;
@@ -1429,17 +2195,18 @@
         window.App.settings.scoutComputeDevice = val;
         if (window.StorageManager) window.StorageManager.saveSettings(window.App.settings);
       }
-      // Reset daemon on device switch
-      window.ScoutHandler.unloadModel();
+      if (window.ScoutHandler && window.ScoutHandler.unloadModel) {
+        window.ScoutHandler.unloadModel(function () {});
+      }
     },
 
     freeMemory: function () {
-      window.ScoutHandler.unloadModel().then(function () {
+      if (!window.ScoutHandler || !window.ScoutHandler.unloadModel) return;
+      window.ScoutHandler.unloadModel(function () {
         _toast('Scene Scout AI memory freed.', 'success');
       });
     },
 
-    // --- DB Prompt Modal ---
     closeDbPromptModal: function () {
       var m = _$('scoutDbPromptModal');
       if (m) m.style.display = 'none';
@@ -1458,7 +2225,6 @@
       if (fn) fn(picked);
     },
 
-    // --- Hit Selection, Context Menu & NLE Import ---
     onHitEnter: function (card, idx, gridId) {
       var hits = _getHitsForGrid(gridId);
       if (hits[idx]) _startHoverPreview(card, hits[idx]);
@@ -1468,10 +2234,39 @@
       _stopHoverPreview();
     },
 
+    onHitKeyDown: function (ev, idx, gridId) {
+      if (ev.key === ' ' || ev.key === 'Spacebar') {
+        ev.preventDefault();
+        this.onHitClick(ev, idx, gridId);
+      } else if (ev.key === 'Enter') {
+        var hits = _getHitsForGrid(gridId);
+        if (hits[idx]) {
+          ev.preventDefault();
+          _importHitsToNLE([hits[idx]], ev.shiftKey ? 'span_selected' : 'playhead');
+        }
+      }
+    },
+
     onHitClick: function (ev, idx, gridId) {
       var hits = _getHitsForGrid(gridId);
       var hit = hits[idx];
       if (!hit) return;
+      var grid = _$(gridId);
+
+      if (ev && ev.shiftKey && _lastClickedGrid === gridId && _lastClickedIdx >= 0) {
+        var from = Math.min(_lastClickedIdx, idx);
+        var to = Math.max(_lastClickedIdx, idx);
+        for (var r = from; r <= to; r++) {
+          if (!hits[r]) continue;
+          _selectedIds[_hitId(hits[r])] = hits[r];
+          var rCard = grid ? grid.querySelector('.clip-wrapper[data-hit-idx="' + r + '"]') : null;
+          if (rCard) rCard.classList.add('selected');
+        }
+        _lastClickedIdx = idx;
+        _syncSelectionUI();
+        return;
+      }
+
       var id = _hitId(hit);
       var isSel;
       if (_selectedIds[id]) {
@@ -1481,12 +2276,15 @@
         _selectedIds[id] = hit;
         isSel = true;
       }
+      _lastClickedIdx = idx;
+      _lastClickedGrid = gridId;
       _syncSelectionUI();
-      var grid = _$(gridId);
       var card = grid ? grid.querySelector('.clip-wrapper[data-hit-idx="' + idx + '"]') : null;
-      if (card) {
-        card.classList.toggle('selected', isSel);
-      }
+      if (card) card.classList.toggle('selected', isSel);
+    },
+
+    clearSelection: function () {
+      _clearSelectionState();
     },
 
     importSingleHit: function (idx, gridId) {
@@ -1496,7 +2294,8 @@
 
     importSelectedToAE: function () {
       var keys = Object.keys(_selectedIds);
-      var list = keys.map(function (k) { return _selectedIds[k]; });
+      var list = [];
+      for (var i = 0; i < keys.length; i++) list.push(_selectedIds[keys[i]]);
       _importHitsToNLE(list);
     },
 
@@ -1507,9 +2306,15 @@
       if (!_ctxHit) return;
       var menu = _$('scoutContextMenu');
       if (!menu) return;
-      menu.style.left = Math.min(ev.clientX, window.innerWidth - 175) + 'px';
-      menu.style.top = Math.min(ev.clientY, window.innerHeight - 130) + 'px';
+      menu.style.visibility = 'hidden';
       menu.style.display = 'flex';
+      var mw = menu.offsetWidth || 180;
+      var mh = menu.offsetHeight || 160;
+      var left = Math.max(8, Math.min(ev.clientX, window.innerWidth - mw - 8));
+      var top = Math.max(8, Math.min(ev.clientY, window.innerHeight - mh - 8));
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+      menu.style.visibility = '';
     },
 
     ctxImport: function () {
@@ -1525,8 +2330,8 @@
       this.enterMode('flow');
       this.setFlowClip({
         path: _ctxHit.videoPath,
-        startMs: _ctxHit.startMs,
-        endMs: _ctxHit.endMs
+        startMs: _ctxHit.startMs != null ? _ctxHit.startMs : Math.round(_hitStartSec(_ctxHit) * 1000),
+        endMs: _ctxHit.endMs != null ? _ctxHit.endMs : Math.round(_hitEndSec(_ctxHit) * 1000)
       });
     },
 
@@ -1538,7 +2343,7 @@
 
     ctxCopyTime: function () {
       if (!_ctxHit) return;
-      var text = _fmtTime(_ctxHit.startSec) + ' - ' + _fmtTime(_ctxHit.endSec);
+      var text = _fmtTime(_hitStartSec(_ctxHit)) + ' - ' + _fmtTime(_hitEndSec(_ctxHit));
       try {
         var ta = document.createElement('textarea');
         ta.value = text;
@@ -1554,7 +2359,6 @@
       }
     },
 
-    // --- Missing File Modal ---
     closeMissingModal: function () {
       var m = _$('scoutMissingFileModal');
       if (m) m.style.display = 'none';
@@ -1565,27 +2369,72 @@
       if (!_missingHit || !window.FileSystem || !window.FileSystem.openFolderDialog) return;
       var dir = window.FileSystem.openFolderDialog();
       if (!dir) return;
-      var db = _missingHit.database;
+      var dbs = _resolveDbPathsForHit(_missingHit);
       this.closeMissingModal();
-      window.ScoutHandler.relinkDatabase(db, [dir], true).then(function (res) {
-        _toast('Relinked ' + (res.relinked || 0) + ' file(s).', 'success');
-        window.ScoutPanel.refreshDatabases();
-      }).catch(function (err) {
-        _toast(err.message || 'Relink failed', 'error');
-      });
+      if (!dbs.length) return;
+      var totalRelinked = 0;
+      var idx = 0;
+      var lastErr = null;
+      function nextDb() {
+        if (idx >= dbs.length) {
+          if (lastErr && totalRelinked === 0) {
+            _toast(lastErr.message || 'Relink failed', 'error');
+          } else {
+            _toast('Relinked ' + totalRelinked + ' file(s).', 'success');
+          }
+          window.ScoutPanel.refreshDatabases();
+          return;
+        }
+        window.ScoutHandler.relinkDatabase(dbs[idx++], [dir], true, function (err, res) {
+          if (err) lastErr = err;
+          else if (res && res.relinked) totalRelinked += res.relinked;
+          nextDb();
+        });
+      }
+      nextDb();
     },
 
     removeMissingVideo: function () {
       if (!_missingHit) return;
       var hit = _missingHit;
+      var dbs = _resolveDbPathsForHit(hit);
       this.closeMissingModal();
-      window.ScoutHandler.listVideos(hit.database).then(function (vids) {
-        var match = (vids || []).find(function (v) { return v.filepath === hit.videoPath; });
-        if (match) return window.ScoutHandler.deleteVideo(hit.database, match.id);
-      }).then(function () {
-        _toast('Removed missing video from collection.', 'info');
-        window.ScoutPanel.refreshDatabases();
-      }).catch(function () { });
+      if (!dbs.length) return;
+      var idx = 0;
+      var removedAny = false;
+      function nextDb() {
+        if (idx >= dbs.length) {
+          if (removedAny) _toast('Removed missing video from collection.', 'info');
+          window.ScoutPanel.refreshDatabases();
+          return;
+        }
+        var dbPath = dbs[idx++];
+        window.ScoutHandler.listVideos(dbPath, function (err, vids) {
+          if (err || !vids || !vids.length) {
+            nextDb();
+            return;
+          }
+          var match = null;
+          for (var i = 0; i < vids.length; i++) {
+            if (_samePath(vids[i].filepath, hit.videoPath)) {
+              match = vids[i];
+              break;
+            }
+          }
+          if (!match) {
+            nextDb();
+            return;
+          }
+          window.ScoutHandler.deleteVideo(dbPath, match.id, function (delErr) {
+            if (!delErr) {
+              removedAny = true;
+              delete _videosByDb[_normPath(dbPath)];
+            }
+            nextDb();
+          });
+        });
+      }
+      nextDb();
     }
   };
 })();
