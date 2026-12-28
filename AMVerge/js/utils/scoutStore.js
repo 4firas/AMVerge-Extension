@@ -354,6 +354,24 @@
       _save();
     },
 
+    forgetPath: function (dbPath) {
+      var s = this.get();
+      var idx;
+      while ((idx = _findPathIndex(s.selectedDatabases, dbPath)) !== -1) s.selectedDatabases.splice(idx, 1);
+      while ((idx = _findPathIndex(s.expandedDatabases, dbPath)) !== -1) s.expandedDatabases.splice(idx, 1);
+      while ((idx = _findPathIndex(s.externalPaths, dbPath)) !== -1) s.externalPaths.splice(idx, 1);
+      while ((idx = _findPathIndex(s.unloadedPaths, dbPath)) !== -1) s.unloadedPaths.splice(idx, 1);
+      for (var k in s.displayNames) {
+        if (s.displayNames.hasOwnProperty(k) && _samePath(k, dbPath)) {
+          delete s.displayNames[k];
+        }
+      }
+      if (s.openedDatabase && _samePath(s.openedDatabase, dbPath)) {
+        s.openedDatabase = null;
+      }
+      _save();
+    },
+
     restorePath: function (dbPath) {
       var s = this.get();
       var changed = false;

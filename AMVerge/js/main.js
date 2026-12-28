@@ -1649,6 +1649,9 @@
       if (window.ToolsPanel && window.ToolsPanel.syncVisibility) {
         window.ToolsPanel.syncVisibility();
       }
+      if (window.ScoutPanel && typeof window.ScoutPanel.resetState === 'function') {
+        window.ScoutPanel.resetState();
+      }
       if (window.ScoutPanel && window.ScoutPanel.syncVisibility) {
         window.ScoutPanel.syncVisibility();
       }

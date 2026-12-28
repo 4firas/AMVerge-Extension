@@ -2,6 +2,7 @@
   var _daemon = null;
   var _activeProc = null;
   var _activeOp = null;
+  var _activeCliSearches = [];
   var _daemonSkipCount = 0;
   var _tmpSeq = 0;
 
@@ -86,8 +87,34 @@
     return !!(_daemon && _daemon.proc && !_daemon.exited && !_daemon.proc._scoutExited);
   }
 
+  function _hasPendingModelAction() {
+    if (!_daemon || !_daemon.pending) return false;
+    var keys = Object.keys(_daemon.pending);
+    for (var i = 0; i < keys.length; i++) {
+      var req = _daemon.pending[keys[i]];
+      if (req && req.isModelAction) return true;
+    }
+    return false;
+  }
+
+  function _removeCliSearch(proc) {
+    if (!proc) return;
+    var idx = _activeCliSearches.indexOf(proc);
+    if (idx !== -1) _activeCliSearches.splice(idx, 1);
+  }
+
+  function _cancelCliSearches(sync) {
+    if (!_activeCliSearches.length) return;
+    var list = _activeCliSearches.slice();
+    _activeCliSearches = [];
+    for (var i = 0; i < list.length; i++) {
+      list[i]._scoutCanceled = true;
+      _killProcTree(list[i], !!sync);
+    }
+  }
+
   function _isBusy() {
-    return !!(_activeOp || _activeProc);
+    return !!(_activeOp || _activeProc || _activeCliSearches.length > 0 || _hasPendingModelAction());
   }
 
   function _scheduleStatusRefresh(state) {
@@ -440,6 +467,7 @@
     var env = _buildEnv(opts.device);
     var timeoutMs = opts.timeoutMs != null ? opts.timeoutMs : DEFAULT_CLI_TIMEOUT_MS;
     var trackActive = !!opts.trackActive;
+    var trackSearch = !!opts.trackSearch;
 
     function tryCandidate(idx) {
       var cli = candidates[idx];
@@ -462,6 +490,9 @@
       if (trackActive) {
         _activeProc = proc;
       }
+      if (trackSearch) {
+        _activeCliSearches.push(proc);
+      }
 
       var settled = false;
       var timer = null;
@@ -480,6 +511,7 @@
         settled = true;
         clearTimer();
         if (trackActive && _activeProc === proc) _activeProc = null;
+        if (trackSearch) _removeCliSearch(proc);
         done(err, res);
       }
 
@@ -509,6 +541,7 @@
         if (settled) return;
         clearTimer();
         if (trackActive && _activeProc === proc) _activeProc = null;
+        if (trackSearch) _removeCliSearch(proc);
         if (_isEnoent(err) && idx + 1 < candidates.length) {
           settled = true;
           return tryCandidate(idx + 1);
@@ -1167,6 +1200,7 @@
       _killProcTree(_activeProc, true);
       _activeProc = null;
     }
+    _cancelCliSearches(true);
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -1589,7 +1623,7 @@
           args.push('--', params.query);
         }
 
-        _runCliJson(args, { device: device, timeoutMs: timeoutMs }, function (cliErr, cliRes) {
+        _runCliJson(args, { device: device, timeoutMs: timeoutMs, trackSearch: true }, function (cliErr, cliRes) {
           if (cliErr) return done(cliErr);
           done(null, { results: (cliRes && cliRes.results) || [], flow: (cliRes && cliRes.flow) || null });
         });
@@ -1720,7 +1754,7 @@
       opts = opts || {};
       var done = typeof cb === 'function' ? cb : function () {};
       if (!opts.force && _isBusy()) {
-        return done(_makeError('Model is busy with an active indexing job.', 'BUSY'));
+        return done(_makeError('Model is busy with an active job.', 'BUSY'));
       }
       if (opts.force) {
         if (_activeOp) {
@@ -1732,6 +1766,7 @@
           _killProcTree(_activeProc, false);
           _activeProc = null;
         }
+        _cancelCliSearches(false);
       }
       if (_daemon) {
         _teardownDaemon('Unloaded by user', false, 'UNLOADED', false);
@@ -1751,6 +1786,7 @@
         _killProcTree(_activeProc, false);
         _activeProc = null;
       }
+      _cancelCliSearches(false);
       if (_daemon) {
         _teardownDaemon('Canceled.', true, 'CANCELED', false);
       }

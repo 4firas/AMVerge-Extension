@@ -725,8 +725,8 @@
       if (fs && typeof fs.fileExists === 'function' && !fs.fileExists(dir) && typeof fs.createFolder === 'function') {
         try { fs.createFolder(dir); } catch (e) {}
       }
-      if (fs && typeof fs.revealInExplorer === 'function') {
-        fs.revealInExplorer(dir);
+      if (fs && typeof fs.openFolder === 'function') {
+        fs.openFolder(dir);
       }
     },
 

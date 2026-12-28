@@ -266,6 +266,14 @@ function testFileSystemFixes() {
     'file:///D:/AMVerge%20%231/scene%3Fcover.jpg'
   );
   assert.strictEqual(
+    winFs.fileUrl('\\\\NAS\\Anime\\ep1.mp4'),
+    'file://NAS/Anime/ep1.mp4'
+  );
+  assert.strictEqual(
+    winFs.fileUrl('\\\\NAS\\Anime #1\\ep?2.mp4'),
+    'file://NAS/Anime%20%231/ep%3F2.mp4'
+  );
+  assert.strictEqual(
     winFs.fileUrl('/Users/fir4s/anime #1?ep=2.mp4'),
     'file:///Users/fir4s/anime%20%231%3Fep=2.mp4'
   );
@@ -307,6 +315,10 @@ function testFileSystemFixes() {
   assert.strictEqual(winFs.revealInExplorer('C:/Anime//ep1.mp4'), true);
   assert.strictEqual(winSpawnCalls[0].cmd, 'explorer.exe');
   assert.strictEqual(winSpawnCalls[0].args[0], '/select,' + path.normalize('C:/Anime//ep1.mp4'));
+
+  assert.strictEqual(winFs.openFolder('C:/AMVerge/amverge-scene-scout'), true);
+  assert.strictEqual(winSpawnCalls[1].cmd, 'explorer.exe');
+  assert.deepStrictEqual(Array.from(winSpawnCalls[1].args), [path.normalize('C:/AMVerge/amverge-scene-scout')]);
 
   const macCalls = [];
   const macSpawnCalls = [];
@@ -353,6 +365,10 @@ function testFileSystemFixes() {
   assert.strictEqual(macFs.revealInExplorer('/Users/test/a.mp4'), true);
   assert.strictEqual(macSpawnCalls[0].cmd, 'open');
   assert.deepStrictEqual(Array.from(macSpawnCalls[0].args), ['-R', '/Users/test/a.mp4']);
+
+  assert.strictEqual(macFs.openFolder('/Users/test/amverge-scene-scout'), true);
+  assert.strictEqual(macSpawnCalls[1].cmd, 'open');
+  assert.deepStrictEqual(Array.from(macSpawnCalls[1].args), ['/Users/test/amverge-scene-scout']);
 
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
@@ -1185,6 +1201,7 @@ function testMainFactoryResetAndAiInstallModal() {
   let unloaded = false;
   let unloadOpts = null;
   let storeCleared = false;
+  let scoutReset = false;
   let scoutSynced = false;
   let setupShown = false;
 
@@ -1197,7 +1214,10 @@ function testMainFactoryResetAndAiInstallModal() {
   };
   ctx.window.ScoutHandler = { unloadModel: (opts) => { unloaded = true; unloadOpts = opts; } };
   ctx.window.ScoutStore = { clear: () => { storeCleared = true; } };
-  ctx.window.ScoutPanel = { syncVisibility: () => { scoutSynced = true; } };
+  ctx.window.ScoutPanel = {
+    resetState: () => { scoutReset = true; },
+    syncVisibility: () => { scoutSynced = true; }
+  };
   ctx.window.ToolsSetup = { show: () => { setupShown = true; }, _resolvedPython: 'x' };
   ctx.window.AmvergeRuntime = { runtimeDir: () => '/rt' };
   ctx.window.FileSystem = { getAppAiPython: () => null };
@@ -1234,6 +1254,7 @@ function testMainFactoryResetAndAiInstallModal() {
   assert.strictEqual(unloaded, true);
   assert.strictEqual(unloadOpts && unloadOpts.force, true);
   assert.strictEqual(storeCleared, true);
+  assert.strictEqual(scoutReset, true);
   assert.strictEqual(scoutSynced, true);
   assert.strictEqual(setupShown, true);
   assert.strictEqual(app.settings.sceneScoutEnabled, true);
@@ -1717,6 +1738,372 @@ function testMainSaveSettingsScoutParity() {
   assert.strictEqual(autoUpgradeCalls, 1);
 }
 
+function makeScoutPanelDomContext(platform) {
+  const elements = {};
+  const toasts = [];
+  function makeEl(id) {
+    const classes = new Set();
+    const attrs = {};
+    return {
+      id,
+      style: {},
+      dataset: {},
+      children: [],
+      options: [],
+      value: '',
+      checked: false,
+      disabled: false,
+      innerHTML: '',
+      textContent: '',
+      title: '',
+      src: '',
+      paused: false,
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        toggle(name, force) {
+          if (force === undefined ? !classes.has(name) : force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains: (name) => classes.has(name)
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      removeAttribute(k) {
+        delete attrs[k];
+        if (k === 'src') this.src = '';
+      },
+      appendChild(c) { this.children.push(c); return c; },
+      insertBefore(c) { this.children.push(c); return c; },
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      select() {},
+      pause() { this.paused = true; },
+      load() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100 }; }
+    };
+  }
+  const ctx = makeBaseContext({
+    process: { env: {}, platform: platform || 'darwin', pid: 777 }
+  });
+  ctx.document = {
+    body: makeEl('body'),
+    documentElement: makeEl('html'),
+    getElementById(id) {
+      if (!elements[id]) elements[id] = makeEl(id);
+      return elements[id];
+    },
+    createElement: (tag) => makeEl(tag),
+    querySelectorAll: () => [],
+    addEventListener() {}
+  };
+  ctx.window.document = ctx.document;
+  ctx.window.showToast = (msg, type) => { toasts.push({ msg, type }); };
+  ctx.window.getComputedStyle = () => ({ getPropertyValue: () => '' });
+  ctx.window.FileSystem = {
+    fs,
+    path,
+    os,
+    isWindows: () => (platform === 'win32'),
+    fileExists: () => true,
+    fileUrl: (p) => 'file:///' + String(p).replace(/\\/g, '/').replace(/^\/+/, '')
+  };
+  ctx._elements = elements;
+  ctx._toasts = toasts;
+  return ctx;
+}
+
+function testScoutPanelDeleteRecreateAndHybridZero() {
+  const ctx = makeScoutPanelDomContext('darwin');
+  const rootDir = '/tmp/scout-root';
+  const dbPath = path.join(rootDir, 'JJK.scoutdb');
+  let diskDbs = [];
+
+  ctx.window.ScoutHandler = {
+    getRoot: () => rootDir,
+    listDatabases(cb) { cb(null, diskDbs.slice()); },
+    createDatabase(target, cb) {
+      const db = { path: dbPath, name: target, videoCount: 0, sceneCount: 0, schemaStatus: 'ready' };
+      diskDbs = [db];
+      cb(null, db);
+    },
+    deleteDatabase(_p, cb) {
+      diskDbs = [];
+      cb(null, { deleted: true });
+    },
+    isBusy: () => false,
+    getDaemonState: () => ({ running: false, loaded: false, standby: false, loading: false, device: 'auto', backend: null, deviceName: null, decodeBackends: [] })
+  };
+
+  loadScript(ctx, 'AMVerge/js/utils/scoutStore.js');
+  loadScript(ctx, 'AMVerge/js/components/scoutPanel.js');
+
+  const store = ctx.window.ScoutStore;
+  const panel = ctx.window.ScoutPanel;
+
+  ctx.document.getElementById('scoutNewDbName').value = 'JJK';
+  panel.confirmCreateDb();
+  assert.strictEqual(store.isPathUnloaded(dbPath), false);
+  assert.strictEqual(store.isSelectedDatabase(dbPath), true);
+  assert.ok(ctx.document.getElementById('scoutDbList').innerHTML.indexOf('JJK') !== -1);
+
+  store.toggleExpandedDatabase(dbPath);
+  store.setDisplayName(dbPath, 'JJK Custom');
+  panel.deleteDb(dbPath, 'JJK');
+  panel.executeConfirmAction();
+
+  assert.strictEqual(store.isPathUnloaded(dbPath), false, 'Deleting a DB from disk must NOT persist it in unloadedPaths');
+  assert.strictEqual(store.isSelectedDatabase(dbPath), false);
+  assert.strictEqual(store.isDatabaseExpanded(dbPath), false);
+  assert.strictEqual(store.get().externalPaths.length, 0);
+
+  store.unloadPath(dbPath);
+  assert.strictEqual(store.isPathUnloaded(dbPath), true);
+  ctx.document.getElementById('scoutNewDbName').value = 'JJK';
+  panel.confirmCreateDb();
+  assert.strictEqual(store.isPathUnloaded(dbPath), false, 'confirmCreateDb must restorePath even for default-root DBs');
+  assert.ok(ctx.document.getElementById('scoutDbList').innerHTML.indexOf('JJK') !== -1, 'Recreated collection must be visible in sidebar');
+
+  ctx.window.FileSystem.openFileDialog = () => '/tmp/ref.png';
+  ctx.document.getElementById('scoutSearchInput').value = 'sword fight';
+  panel.pickReferenceImage();
+  panel.setHybridWeight('0');
+  assert.strictEqual(store.getSettings().hybridTextWeight, 0);
+  panel._syncRefImgUI();
+  assert.strictEqual(ctx.document.getElementById('scoutHybridSlider').value, 0, 'Hybrid slider 0 must NOT snap to 50');
+
+  panel.setHybridWeight('100');
+  assert.strictEqual(store.getSettings().hybridTextWeight, 1);
+  panel._syncRefImgUI();
+  assert.strictEqual(ctx.document.getElementById('scoutHybridSlider').value, 100);
+
+  panel.setHybridWeight('not-a-number');
+  assert.strictEqual(store.getSettings().hybridTextWeight, 0.5);
+}
+
+async function testScoutBusyDuringSearchAndConcurrentIndexGuard() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amverge-scout-busy-'));
+  const scoutRoot = path.join(tmpDir, 'scout-root');
+  const spawned = [];
+  let holdDaemonSearch = null;
+  let holdCliSearch = null;
+  let daemonFailsTransport = false;
+
+  const ctx = makeScoutPanelDomContext('darwin');
+  ctx.window.App = {
+    settings: { scoutComputeDevice: 'cuda:0', scoutIndexingQuality: 'balanced' },
+    _resolveCliCandidates: () => [{ command: 'amverge', prefix: [] }]
+  };
+  ctx.window.FileSystem.getSceneScoutDir = () => scoutRoot;
+  ctx.window.FileSystem.getAppProcessEnv = () => ({ AMVERGE_SCENE_SCOUT_DIR: scoutRoot });
+  ctx.window.FileSystem.childProcess = {
+    spawn(cmd, args, opts) {
+      const proc = makeMockProc(3000 + spawned.length);
+      const rec = { cmd, args, opts, proc };
+      spawned.push(rec);
+      if (args.indexOf('daemon') !== -1) {
+        if (daemonFailsTransport) {
+          setImmediate(() => proc.emit('error', { code: 'ENOENT', message: 'ENOENT' }));
+        } else {
+          proc.stdin.onWrite = (raw) => {
+            const msg = JSON.parse(raw.trim());
+            if (msg.action === 'shutdown') return;
+            if (msg.action === 'search') {
+              holdDaemonSearch = () => {
+                proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', results: [], flow: null }) + '\n');
+              };
+            } else if (msg.action === 'status') {
+              setImmediate(() => {
+                proc.stdout.emit('data', JSON.stringify({
+                  id: msg.id, status: 'ok', loaded: true, standby: false,
+                  device: 'cuda:0', backend: 'cuda', device_name: 'RTX 4090', decode_backends: ['nvdec']
+                }) + '\n');
+              });
+            } else if (msg.action === 'standby') {
+              setImmediate(() => {
+                proc.stdout.emit('data', JSON.stringify({ id: msg.id, status: 'ok', state: 'standby' }) + '\n');
+              });
+            }
+          };
+        }
+      } else if (args.indexOf('search') !== -1) {
+        holdCliSearch = () => {
+          proc.stdout.emit('data', JSON.stringify({ results: [], flow: null }));
+          proc.emit('close', 0);
+        };
+      }
+      return proc;
+    }
+  };
+
+  loadScript(ctx, 'AMVerge/js/utils/scoutStore.js');
+  loadScript(ctx, 'AMVerge/js/utils/scoutHandler.js');
+  loadScript(ctx, 'AMVerge/js/components/scoutPanel.js');
+
+  const handler = ctx.window.ScoutHandler;
+  const panel = ctx.window.ScoutPanel;
+
+  let firstSearchDone = false;
+  handler.search({ query: 'warmup', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, () => { firstSearchDone = true; });
+  assert.strictEqual(handler.isBusy(), true, 'isBusy() must be true while daemon search is pending');
+
+  const midSearchUnloadErr = await new Promise((resolve) => handler.unloadModel((err) => resolve(err)));
+  assert.ok(midSearchUnloadErr && midSearchUnloadErr.code === 'BUSY', 'unloadModel must reject with BUSY during search');
+
+  holdDaemonSearch();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.strictEqual(firstSearchDone, true);
+  assert.strictEqual(handler.isBusy(), false);
+  assert.strictEqual(handler.getDaemonState().loaded, true);
+
+  let standbyCalls = 0;
+  const origStandby = handler.standbyModel.bind(handler);
+  handler.standbyModel = (cb) => {
+    standbyCalls++;
+    return origStandby(cb);
+  };
+
+  let secondSearchDone = false;
+  holdDaemonSearch = null;
+  handler.search({ query: 'mid-tab-switch', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, () => { secondSearchDone = true; });
+  assert.strictEqual(handler.isBusy(), true);
+  panel.onDeactivate();
+  assert.strictEqual(standbyCalls, 0, 'onDeactivate must NOT call standbyModel while search is in flight');
+
+  holdDaemonSearch();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(secondSearchDone, true);
+  assert.strictEqual(handler.isBusy(), false);
+
+  panel.onDeactivate();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(standbyCalls, 1, 'onDeactivate should standby once search finishes');
+
+  handler.unloadModel({ force: true });
+
+  daemonFailsTransport = true;
+  let cliSearchDone = false;
+  handler.search({ query: 'cli-fallback', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, () => { cliSearchDone = true; });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(holdCliSearch, 'Expected CLI search fallback process');
+  assert.strictEqual(handler.isBusy(), true, 'isBusy() must be true while CLI fallback search is running');
+  holdCliSearch();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(cliSearchDone, true);
+  assert.strictEqual(handler.isBusy(), false);
+
+  let addCalls = 0;
+  let finishFirstAdd = null;
+  ctx.window.ScoutHandler.addVideo = (_params, cb) => {
+    addCalls++;
+    finishFirstAdd = () => cb(null, { done: true });
+  };
+  ctx.window.ScoutHandler.listDatabases = (cb) => cb(null, [{ path: '/db/a.scoutdb', name: 'A', schemaStatus: 'ready' }]);
+  ctx.window.ScoutHandler.isBusy = () => addCalls > 0 && finishFirstAdd !== null;
+  ctx.document.getElementById('scoutAddDbSelect').value = '/db/a.scoutdb';
+  ctx.document.getElementById('scoutAddDetectorSelect').value = 'keyframe_detection';
+  panel.openAddEpisodesModal('/db/a.scoutdb', ['/v/ep1.mp4']);
+  ctx.document.getElementById('scoutAddDbSelect').value = '/db/a.scoutdb';
+  panel.confirmAddEpisodes();
+  assert.strictEqual(addCalls, 1);
+
+  ctx._toasts.length = 0;
+  panel.confirmAddEpisodes();
+  assert.strictEqual(addCalls, 1, 'confirmAddEpisodes must block concurrent indexing');
+  assert.ok(ctx._toasts.some((t) => t.type === 'error' && t.msg.indexOf('Wait for the current Scene Scout job') !== -1));
+
+  const doneFn = finishFirstAdd;
+  finishFirstAdd = null;
+  doneFn();
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+function testSettingsOpenScoutCollectionsDirAndResetState() {
+  const settingsCtx = makeBaseContext({ process: { env: {}, platform: 'darwin', pid: 888 } });
+  const openedFolders = [];
+  const revealedPaths = [];
+  const createdFolders = [];
+  settingsCtx.window.ScoutHandler = { getRoot: () => '/Users/test/AMVerge/amverge-scene-scout' };
+  settingsCtx.window.FileSystem = {
+    fileExists: () => false,
+    createFolder: (d) => { createdFolders.push(d); },
+    openFolder: (d) => { openedFolders.push(d); return true; },
+    revealInExplorer: (p) => { revealedPaths.push(p); return true; }
+  };
+  loadScript(settingsCtx, 'AMVerge/js/components/settingsPanel.js');
+  settingsCtx.window.SettingsPanel.openScoutCollectionsDir();
+  assert.deepStrictEqual(createdFolders, ['/Users/test/AMVerge/amverge-scene-scout']);
+  assert.deepStrictEqual(openedFolders, ['/Users/test/AMVerge/amverge-scene-scout']);
+  assert.deepStrictEqual(revealedPaths, [], 'openScoutCollectionsDir must use openFolder, not revealInExplorer');
+
+  const panelCtx = makeScoutPanelDomContext('darwin');
+  const rootDir = '/tmp/scout-reset';
+  const dbPath = path.join(rootDir, 'Show.scoutdb');
+  const sampleHit = {
+    database: dbPath,
+    videoPath: '/tmp/ep1.mp4',
+    sceneIndex: 0,
+    startMs: 1000,
+    endMs: 3000,
+    score: 0.92
+  };
+  panelCtx.window.ScoutHandler = {
+    getRoot: () => rootDir,
+    listDatabases(cb) { cb(null, [{ path: dbPath, name: 'Show', videoCount: 1, sceneCount: 1, schemaStatus: 'ready' }]); },
+    search(_params, cb) { cb(null, { results: [sampleHit], flow: null }); },
+    clipMotion(_p, _o, cb) { cb(null, { start: { subject: 'right' }, end: { subject: 'left' } }); },
+    isBusy: () => false,
+    getDaemonState: () => ({ running: false, loaded: false, standby: false, loading: false, device: 'auto', backend: null, deviceName: null, decodeBackends: [] })
+  };
+
+  loadScript(panelCtx, 'AMVerge/js/utils/scoutStore.js');
+  loadScript(panelCtx, 'AMVerge/js/components/scoutPanel.js');
+  const store = panelCtx.window.ScoutStore;
+  const panel = panelCtx.window.ScoutPanel;
+
+  store.setSelectedDatabases([dbPath]);
+  store.setHeroDismissed(true);
+  panel.refreshDatabases();
+
+  panelCtx.window.FileSystem.openFileDialog = () => '/tmp/ref.png';
+  panelCtx.document.getElementById('scoutSearchInput').value = 'rain';
+  panel.pickReferenceImage();
+  panel.runSearch();
+  panel.onHitClick({}, 0, 'scoutResultsGrid');
+  assert.strictEqual(panelCtx.document.getElementById('scoutSelCount').textContent, '1 selected');
+  assert.strictEqual(panelCtx.document.getElementById('scoutSelectionBar').style.display, 'flex');
+
+  panel.setFlowClip({ path: '/tmp/flow.mp4', startMs: 0, endMs: 2000 });
+  panel.setDbFilter('Sho');
+  panel.toggleMotionFilter();
+
+  store.clear();
+  panel.resetState();
+
+  assert.strictEqual(panelCtx.document.getElementById('scoutResultsGrid').innerHTML, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutFlowResultsGrid').innerHTML, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutSelectionBar').style.display, 'none');
+  assert.strictEqual(panelCtx.document.getElementById('scoutSelCount').textContent, '0 selected');
+  assert.strictEqual(panelCtx.document.getElementById('scoutRefImgBar').style.display, 'none');
+  assert.strictEqual(panelCtx.document.getElementById('scoutHybridWrap').style.display, 'none');
+  assert.strictEqual(panelCtx.document.getElementById('scoutSearchInput').value, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutFlowQueryInput').value, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutDbFilterInput').value, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutFlowClipName').textContent, 'No clip selected');
+  assert.strictEqual(panelCtx.document.getElementById('scoutFlowVideo').style.display, 'none');
+  assert.strictEqual(panelCtx.document.getElementById('scoutFlowPlaceholder').style.display, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutHeroView').style.display, '');
+  assert.strictEqual(panelCtx.document.getElementById('scoutActiveView').style.display, 'none');
+
+  panelCtx._toasts.length = 0;
+  panel.runFlowSearch();
+  assert.ok(panelCtx._toasts.some((t) => t.msg === 'Pick a reference clip first.'), '_flowFrom must be cleared by resetState');
+}
+
 const tests = [
   testNodeSyntaxCheckAllJs,
   testStrictEs5AndNoComments,
@@ -1727,7 +2114,10 @@ const tests = [
   testScoutHandlerParityApi,
   testHostJsxExtendScript,
   testMainFactoryResetAndAiInstallModal,
-  testMainSaveSettingsScoutParity
+  testMainSaveSettingsScoutParity,
+  testScoutPanelDeleteRecreateAndHybridZero,
+  testScoutBusyDuringSearchAndConcurrentIndexGuard,
+  testSettingsOpenScoutCollectionsDirAndResetState
 ];
 
 let totalPassed = 0;

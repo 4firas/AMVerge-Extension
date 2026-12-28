@@ -2224,6 +2224,123 @@
       if (!enabled) _stopPlaceholderTimer();
     },
 
+    resetState: function () {
+      _searchSeq++;
+      _flowSearchSeq++;
+      _flowMotionSeq++;
+      if (_autoRerunTimer) {
+        clearTimeout(_autoRerunTimer);
+        _autoRerunTimer = null;
+      }
+      _stopHoverPreview();
+      _stopPlaceholderTimer();
+      _dragDepth = 0;
+      _clearDragFeedback();
+      _databases = [];
+      _videosByDb = {};
+      _backfilledDbs = {};
+      _upgradeAttempted = {};
+      _upgradeQueue = [];
+      _upgrading = false;
+      _upgradeSucceededAny = false;
+      _mode = 'search';
+      _results = [];
+      _flowResults = [];
+      _clearSelectionState();
+      _flowFrom = null;
+      _flowMotion = null;
+      _addFiles = [];
+      _pendingActionAfterDbPrompt = null;
+      _ctxHit = null;
+      _ctxDbPath = null;
+      _missingHit = null;
+      _renameDbPath = null;
+      _confirmAction = null;
+      if (_queryImageIsTemp && _queryImagePath) {
+        _cleanupTempPastedImage(_queryImagePath);
+      }
+      _cleanupAllPastedTempFiles();
+      _queryImagePath = null;
+      _queryImageIsTemp = false;
+      _createDbCustomPath = null;
+      _searchHasRun = false;
+      _indexingDbPath = null;
+      _dbFilterQuery = '';
+      _motionFilterOpen = false;
+      _memActionBusy = false;
+      _standbyInFlight = false;
+      _pendingDropFiles = null;
+      _daemonState = {
+        running: false,
+        loaded: false,
+        standby: false,
+        loading: false,
+        device: 'auto',
+        backend: null,
+        deviceName: null,
+        decodeBackends: []
+      };
+
+      var inp = _$('scoutSearchInput');
+      if (inp) inp.value = '';
+      var heroInp = _$('scoutHeroInput');
+      if (heroInp) heroInp.value = '';
+      var flowQ = _$('scoutFlowQueryInput');
+      if (flowQ) flowQ.value = '';
+      var dbFilter = _$('scoutDbFilterInput');
+      if (dbFilter) dbFilter.value = '';
+      var searchGrid = _$('scoutResultsGrid');
+      if (searchGrid) searchGrid.innerHTML = '';
+      var flowGrid = _$('scoutFlowResultsGrid');
+      if (flowGrid) flowGrid.innerHTML = '';
+      var flowName = _$('scoutFlowClipName');
+      if (flowName) {
+        flowName.textContent = 'No clip selected';
+        flowName.title = '';
+      }
+      var fv = _$('scoutFlowVideo');
+      if (fv) {
+        if (typeof fv.pause === 'function') {
+          try { fv.pause(); } catch (e) {}
+        }
+        fv.onloadedmetadata = null;
+        fv.ontimeupdate = null;
+        if (typeof fv.removeAttribute === 'function') fv.removeAttribute('src');
+        if (typeof fv.load === 'function') {
+          try { fv.load(); } catch (e2) {}
+        }
+        fv.style.display = 'none';
+      }
+      var ph = _$('scoutFlowPlaceholder');
+      if (ph) ph.style.display = '';
+
+      var overlayIds = [
+        'scoutSettingsPopover',
+        'scoutContextMenu',
+        'scoutDbContextMenu',
+        'scoutConfirmModal',
+        'scoutMissingFileModal',
+        'scoutRenameDbModal',
+        'scoutDbPromptModal',
+        'scoutAddEpisodesModal',
+        'scoutCreateDbModal'
+      ];
+      for (var i = 0; i < overlayIds.length; i++) {
+        var ov = _$(overlayIds[i]);
+        if (ov) ov.style.display = 'none';
+      }
+
+      _hideProgress();
+      _setStatus('', false, false);
+      _setStatus('', false, true);
+      this._syncRefImgUI();
+      _renderFlowMotionBar(false);
+      _syncHeroState();
+      this.setMode('search');
+      _syncSettingsUI();
+      _renderDatabases();
+    },
+
     toggleEnabled: function (checked) {
       if (window.App && window.App.settings) {
         window.App.settings.sceneScoutEnabled = !!checked;
@@ -2457,7 +2574,11 @@
       if (_queryImagePath) {
         if (thumb) thumb.src = _fileUrl(_queryImagePath);
         if (nameEl) nameEl.textContent = _basename(_queryImagePath);
-        if (slider) slider.value = Math.round((window.ScoutStore.get().settings.hybridTextWeight || 0.5) * 100);
+        if (slider) {
+          var s = window.ScoutStore.get().settings;
+          var weight = (s && typeof s.hybridTextWeight === 'number' && !isNaN(s.hybridTextWeight)) ? s.hybridTextWeight : 0.5;
+          slider.value = Math.round(weight * 100);
+        }
       } else if (thumb) {
         thumb.removeAttribute('src');
       }
@@ -2533,7 +2654,8 @@
     },
 
     setHybridWeight: function (val) {
-      var w = Math.max(0, Math.min(1, (parseInt(val, 10) || 50) / 100));
+      var n = parseInt(val, 10);
+      var w = isNaN(n) ? 0.5 : Math.max(0, Math.min(1, n / 100));
       window.ScoutStore.updateSettings({ hybridTextWeight: w });
       _scheduleAutoRerun(180);
     },
@@ -2852,6 +2974,9 @@
           return;
         }
         if (db && db.path) {
+          if (window.ScoutStore && typeof window.ScoutStore.restorePath === 'function') {
+            window.ScoutStore.restorePath(db.path);
+          }
           if (isExternal) window.ScoutStore.addExternalPath(db.path);
           if (!_hasPath(window.ScoutStore.get().selectedDatabases, db.path)) {
             window.ScoutStore.toggleSelectedDatabase(db.path);
@@ -2994,7 +3119,16 @@
             _toast(err.message || 'Failed to delete collection', 'error');
             return;
           }
-          window.ScoutStore.unloadPath(dbPath);
+          if (window.ScoutStore && typeof window.ScoutStore.forgetPath === 'function') {
+            window.ScoutStore.forgetPath(dbPath);
+          } else if (window.ScoutStore && typeof window.ScoutStore.get === 'function') {
+            var st = window.ScoutStore.get();
+            var keep = [];
+            for (var si = 0; si < st.selectedDatabases.length; si++) {
+              if (!_samePath(st.selectedDatabases[si], dbPath)) keep.push(st.selectedDatabases[si]);
+            }
+            window.ScoutStore.setSelectedDatabases(keep);
+          }
           delete _videosByDb[_normPath(dbPath)];
           _toast('Deleted collection "' + dbName + '"', 'success');
           window.ScoutPanel.refreshDatabases();
@@ -3112,7 +3246,7 @@
     dbCtxGenerateThumbs: function () {
       var dbPath = _ctxDbPath;
       if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.generateThumbnails) return;
-      if (_isDaemonBusy()) {
+      if (_isDaemonBusy() || _indexingDbPath) {
         _toast('Wait for the current Scene Scout job to finish first.', 'error');
         return;
       }
@@ -3141,7 +3275,7 @@
     dbCtxBackfillMotion: function () {
       var dbPath = _ctxDbPath;
       if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.backfillMotion) return;
-      if (_isDaemonBusy()) {
+      if (_isDaemonBusy() || _indexingDbPath) {
         _toast('Wait for the current Scene Scout job to finish first.', 'error');
         return;
       }
@@ -3359,6 +3493,10 @@
     },
 
     confirmAddEpisodes: function () {
+      if (_isDaemonBusy() || _indexingDbPath) {
+        _toast('Wait for the current Scene Scout job to finish first.', 'error');
+        return;
+      }
       var dbSel = _$('scoutAddDbSelect');
       var detSel = _$('scoutAddDetectorSelect');
       var dbPath = dbSel ? dbSel.value : '';

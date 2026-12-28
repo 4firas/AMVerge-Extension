@@ -142,10 +142,17 @@
     },
 
     fileUrl: function (filePath) {
-      var normalized = String(filePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
-      return 'file:///' + encodeURI(normalized)
+      var normalized = String(filePath || '').replace(/\\/g, '/');
+      var encoded = encodeURI(normalized)
         .replace(/#/g, '%23')
         .replace(/\?/g, '%3F');
+      if (this.isWindows() && normalized.indexOf('//') === 0) {
+        return 'file:' + encoded;
+      }
+      if (normalized.charAt(0) === '/') {
+        return 'file://' + encoded.replace(/^\/+/, '/');
+      }
+      return 'file:///' + encoded;
     },
 
     getExtension: function (filePath) {
@@ -462,6 +469,30 @@
         }
       } catch (e) {
         dbg('warn', 'FileSystem', 'revealInExplorer failed: ' + e);
+      }
+      return false;
+    },
+
+    openFolder: function (dirPath) {
+      var cp = this.childProcess || childProcess;
+      if (!cp || !dirPath) return false;
+      try {
+        if (this.isWindows()) {
+          var normalizedDir = path ? path.normalize(dirPath) : dirPath;
+          var winChild = cp.spawn('explorer.exe', [normalizedDir], { detached: true, stdio: 'ignore', windowsHide: true });
+          if (winChild && typeof winChild.unref === 'function') winChild.unref();
+          return true;
+        }
+        if (process.platform === 'darwin') {
+          var macChild = cp.spawn('open', [dirPath], { detached: true, stdio: 'ignore' });
+          if (macChild && typeof macChild.unref === 'function') macChild.unref();
+          return true;
+        }
+        var linChild = cp.spawn('xdg-open', [dirPath], { detached: true, stdio: 'ignore' });
+        if (linChild && typeof linChild.unref === 'function') linChild.unref();
+        return true;
+      } catch (e) {
+        dbg('warn', 'FileSystem', 'openFolder failed: ' + e);
       }
       return false;
     },
