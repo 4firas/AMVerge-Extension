@@ -578,6 +578,14 @@
   }
 }
 
+@supports not (inset: 0) {
+  @media (max-width: 360px) {
+    .pane-header-actions {
+      margin-top: 6px;
+    }
+  }
+}
+
 /* ====================
    CLIPS GRID
    ==================== */

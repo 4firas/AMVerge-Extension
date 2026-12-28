@@ -505,6 +505,18 @@
   }
 }
 
+@supports not (inset: 0) {
+  @media (max-width: 320px) {
+    .settings-row.settings-row-inline > * + * {
+      margin-left: 8px;
+    }
+
+    .settings-row.settings-row-inline.settings-row-slider > * + * {
+      margin-left: 0;
+    }
+  }
+}
+
 /* a status value with a button beside it, flush right like the plain values above (after the media query so it wins there too) */
 .settings-control.settings-control-end {
   width: auto;

@@ -179,3 +179,9 @@
   max-width: 260px;
   line-height: 1.5;
 }
+
+@supports not (inset: 0) {
+  .history-item-meta > * + * {
+    margin-left: 10px;
+  }
+}

@@ -98,6 +98,17 @@
       return !!(window.App && window.App.isPremiereHost && window.App.isPremiereHost());
     },
 
+    _isResolve: function () {
+      if (window.App && window.App.isResolveHost) return !!window.App.isResolveHost();
+      try {
+        if (window.__adobe_cep__ && window.__adobe_cep__.getHostEnvironment) {
+          var raw = JSON.parse(window.__adobe_cep__.getHostEnvironment() || '{}');
+          if (raw && raw.appId === 'RESOLVE') return true;
+        }
+      } catch (e) {}
+      return false;
+    },
+
     _evalScript: function (script, callback) {
       if (!window.__adobe_cep__ || !window.__adobe_cep__.evalScript) return false;
       window.__adobe_cep__.evalScript(script, callback);
@@ -188,7 +199,7 @@
       var el = document.getElementById('toolsInputPath');
       if (el) {
         if (this._selectedLayer) {
-          el.value = this._isPremiere()
+          el.value = (this._isPremiere() || this._isResolve())
             ? (this._selectedLayer.name || 'Clip')
             : ('Layer #' + this._selectedLayer.index + (this._selectedLayer.name ? ' (' + this._selectedLayer.name + ')' : ''));
           el.title = (this._selectedLayer.name || '') + (this._inputPath ? ' - ' + this._inputPath : '');
@@ -219,7 +230,7 @@
     },
 
     _shouldRenderFromAe: function () {
-      return !!this._selectedLayer && !this._isPremiere() && !!window.__adobe_cep__;
+      return !!this._selectedLayer && !this._isPremiere() && !this._isResolve() && !!window.__adobe_cep__;
     },
 
     run: function () {

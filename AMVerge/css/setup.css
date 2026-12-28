@@ -185,3 +185,9 @@
   font-family: var(--font-ui);
   letter-spacing: 0;
 }
+
+@supports not (inset: 0) {
+  .mode-card-header > * + * {
+    margin-left: 6px;
+  }
+}

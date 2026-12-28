@@ -89,15 +89,34 @@
       return false;
     },
 
+    isResolveHost: function () {
+      try {
+        if (window.csInterface && window.csInterface.getHostEnvironment) {
+          var env = window.csInterface.getHostEnvironment();
+          if (env && env.appId === 'RESOLVE') return true;
+        }
+        if (window.__adobe_cep__ && window.__adobe_cep__.getHostEnvironment) {
+          var raw = JSON.parse(window.__adobe_cep__.getHostEnvironment() || '{}');
+          if (raw && raw.appId === 'RESOLVE') return true;
+        }
+      } catch (e) {}
+      return false;
+    },
+
     getHostDisplayName: function () {
-      return this.isPremiereHost() ? 'Premiere Pro' : 'After Effects';
+      if (this.isPremiereHost()) return 'Premiere Pro';
+      if (this.isResolveHost()) return 'DaVinci Resolve';
+      return 'After Effects';
     },
 
     getHostShortName: function () {
-      return this.isPremiereHost() ? 'Pr' : 'AE';
+      if (this.isPremiereHost()) return 'Pr';
+      if (this.isResolveHost()) return 'Resolve';
+      return 'AE';
     },
 
     applyHostTheme: function () {
+      var theme = this.settings.theme === 'light' ? 'light' : 'dark';
       try {
         var env = null;
         if (window.csInterface && window.csInterface.getHostEnvironment) {
@@ -108,13 +127,18 @@
         var bg = env && env.appSkinInfo && env.appSkinInfo.panelBackgroundColor && env.appSkinInfo.panelBackgroundColor.color;
         if (bg && typeof bg.red === 'number' && typeof bg.green === 'number' && typeof bg.blue === 'number') {
           var lum = (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue);
-          var theme = lum >= 145 ? 'light' : 'dark';
-          document.documentElement.setAttribute('data-theme', theme);
-          this.settings.theme = theme;
-          return;
+          theme = lum >= 145 ? 'light' : 'dark';
         }
       } catch (e) {}
-      document.documentElement.setAttribute('data-theme', this.settings.theme === 'light' ? 'light' : 'dark');
+      document.documentElement.setAttribute('data-theme', theme);
+      this.settings.theme = theme;
+      if (theme === 'light') {
+        if (document.documentElement.style && document.documentElement.style.removeProperty) {
+          document.documentElement.style.removeProperty('--bg-accent');
+        }
+      } else if (this.settings.backgroundGradient && document.documentElement.style && document.documentElement.style.setProperty) {
+        document.documentElement.style.setProperty('--bg-accent', this.settings.backgroundGradient);
+      }
     },
 
     bindHostThemeListener: function () {
@@ -429,13 +453,13 @@
       var btn = document.getElementById('detectActiveLayerBtn');
       var label = document.getElementById('detectLayerLabel');
       var layer = this._selectedLayerInfo;
-      var isPpro = this.isPremiereHost();
-      var itemWord = isPpro ? 'Clip' : 'Layer';
-      var itemWordLower = isPpro ? 'clip' : 'layer';
+      var isClipHost = this.isPremiereHost() || this.isResolveHost();
+      var itemWord = isClipHost ? 'Clip' : 'Layer';
+      var itemWordLower = isClipHost ? 'clip' : 'layer';
       // a timeline layer only: host.jsx also reports project-panel or viewer footage, which carries no layer index
       var ready = Boolean(layer && layer.ok && layer.filePath && layer.layerIndex);
       var name = ready ? (layer.layerName || layer.name || 'Footage') : '';
-      var number = ready ? (isPpro ? ': ' + name : ' #' + layer.layerIndex) : '';
+      var number = ready ? (isClipHost ? ': ' + name : ' #' + layer.layerIndex) : '';
 
       if (btn) {
         btn.disabled = !ready;
@@ -452,7 +476,7 @@
         this.runDetection(layer.filePath);
       } else {
         var hostName = this.getHostDisplayName();
-        var itemWordLower = this.isPremiereHost() ? 'clip' : 'layer';
+        var itemWordLower = (this.isPremiereHost() || this.isResolveHost()) ? 'clip' : 'layer';
         window.showToast('Select a video ' + itemWordLower + ' in ' + hostName + ' first', 'warn');
       }
     },
@@ -944,7 +968,11 @@
       document.documentElement.style.setProperty('--accent-rgb', rgb.r + ', ' + rgb.g + ', ' + rgb.b);
       var relLum = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) / 255;
       document.documentElement.style.setProperty('--accent-contrast', relLum >= 0.55 ? '#0b0f0d' : '#ffffff');
-      if (this.settings.backgroundGradient) {
+      if (this.settings.theme === 'light') {
+        if (document.documentElement.style && document.documentElement.style.removeProperty) {
+          document.documentElement.style.removeProperty('--bg-accent');
+        }
+      } else if (this.settings.backgroundGradient) {
         document.documentElement.style.setProperty('--bg-accent', this.settings.backgroundGradient);
       }
 
@@ -1557,6 +1585,7 @@
         theme: 'dark'
       };
 
+      this.applyHostTheme();
       this.applyAccentColor(this.settings.accentColor, this.settings.backgroundGradient);
       this.applyBackgroundMedia();
       this.applyTimestampVisibility(true);

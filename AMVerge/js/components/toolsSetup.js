@@ -25,6 +25,7 @@
     },
 
     _clearTimers: function () {
+      this._checkSeq = (this._checkSeq || 0) + 1;
       for (var i = 0; i < this._timers.length; i++) {
         clearTimeout(this._timers[i]);
       }
@@ -184,12 +185,15 @@
 
       var candidates = this._pythonCandidates();
       var s = this;
+      var seq = this._checkSeq;
       var idx = 0;
       var tryNext = function () {
+        if (seq !== s._checkSeq) return;
         while (idx < candidates.length) {
           var c = candidates[idx++];
           if (c.isFile && !fs.fileExists(c.cmd)) continue;
           s._execAsync(c.cmd, c.args.concat(['--version']), 5000, function (err, stdout, stderr) {
+            if (seq !== s._checkSeq) return;
             var out = (String(stdout || '') + String(stderr || '')).trim();
             var match = out.match(/Python\s+([0-9]+)\.([0-9]+)/i);
             if (!err && match) {
