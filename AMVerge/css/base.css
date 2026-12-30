@@ -15,8 +15,6 @@
   --surface: rgba(20, 20, 20, 0.65);
   --surface-elevated: rgba(26, 26, 26, 0.85);
   --surface-hover: rgba(40, 40, 40, 0.75);
-  --button-bg: rgba(18, 12, 12, 0.78);
-  --button-hover-bg: rgba(255, 255, 255, 0.08);
   --surface-active: rgba(var(--accent-rgb), 0.16);
   --selector-active-bg: rgba(var(--accent-rgb), 0.18);
   --selector-active-fg: var(--accent);
@@ -54,44 +52,6 @@
   --text-base: 13px;
   --text-lg: 15px;
   --text-xl: 18px;
-}
-
-html[data-theme="light"] {
-  --bg: #f0f0f0;
-  --bg-accent: #e4eae6;
-  --bg-gradient: linear-gradient(160deg, #f3f4f6 50%, var(--bg-accent) 100%);
-  --surface: rgba(255, 255, 255, 0.86);
-  --surface-elevated: rgba(248, 249, 250, 0.96);
-  --surface-hover: rgba(0, 0, 0, 0.06);
-  --button-bg: var(--surface-elevated);
-  --button-hover-bg: var(--surface-hover);
-  --inset: rgba(0, 0, 0, 0.05);
-  --border: rgba(0, 0, 0, 0.14);
-  --border-strong: rgba(0, 0, 0, 0.24);
-  --border-hover: rgba(0, 0, 0, 0.38);
-  --text: #111827;
-  --text-2: #374151;
-  --text-dim: rgba(17, 24, 39, 0.78);
-  --text-faint: rgba(17, 24, 39, 0.56);
-}
-
-html[data-theme="light"] body {
-  background-color: var(--bg);
-}
-
-html[data-theme="light"] .sidebar,
-html[data-theme="light"] .content-area {
-  background: var(--surface);
-}
-
-html[data-theme="light"] .settings-group,
-html[data-theme="light"] .history-item,
-html[data-theme="light"] .modal-content,
-html[data-theme="light"] .pxm-modal,
-html[data-theme="light"] .cs-menu,
-html[data-theme="light"] .cut-card,
-html[data-theme="light"] .toast {
-  background: var(--surface-elevated);
 }
 
 * {
@@ -478,7 +438,7 @@ input, select, textarea, button { font-family: var(--font-ui); letter-spacing: 0
   font-size: var(--text-sm);
   font-weight: 400;
   border: 1px solid var(--border-strong);
-  background: var(--button-bg);
+  background: rgba(18, 12, 12, 0.78);
   color: var(--text);
   border-radius: var(--radius);
   cursor: pointer;
@@ -502,7 +462,7 @@ input, select, textarea, button { font-family: var(--font-ui); letter-spacing: 0
 
 .button:hover:not(:disabled) {
   border-color: var(--border-hover);
-  background: var(--button-hover-bg);
+  background: rgba(255, 255, 255, 0.08);
   color: var(--text);
   transform: translateY(-1px);
 }
@@ -569,37 +529,6 @@ input, select, textarea, button { font-family: var(--font-ui); letter-spacing: 0
   background: rgba(239, 68, 68, 0.18);
   color: #ffffff;
   box-shadow: 0 0 12px rgba(239, 68, 68, 0.35);
-}
-
-html[data-theme="light"] .button-accent {
-  background: rgba(var(--accent-rgb), 0.16);
-  border-color: rgba(var(--accent-rgb), 0.75);
-  color: var(--text);
-}
-
-html[data-theme="light"] .button-accent:hover:not(:disabled),
-html[data-theme="light"] .button-accent-hover:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--accent-contrast);
-  box-shadow: 0 0 14px rgba(var(--accent-rgb), 0.3);
-}
-
-html[data-theme="light"] .button-accent-hover:hover:not(:disabled) .icon {
-  color: var(--accent-contrast);
-}
-
-html[data-theme="light"] .button-danger {
-  color: #b91c1c;
-  border-color: rgba(220, 38, 38, 0.55);
-  background: rgba(239, 68, 68, 0.1);
-}
-
-html[data-theme="light"] .button-danger:hover:not(:disabled) {
-  border-color: #dc2626;
-  background: #dc2626;
-  color: #ffffff;
-  box-shadow: 0 0 12px rgba(220, 38, 38, 0.3);
 }
 
 

@@ -34,8 +34,6 @@
 
       this.loadSettings();
       this.applyHostBranding();
-      this.applyHostTheme();
-      this.bindHostThemeListener();
       this.initModules();
       window.SettingsPanel.populate(this.settings);
       this.bindEvents();
@@ -113,43 +111,6 @@
       if (this.isPremiereHost()) return 'Pr';
       if (this.isResolveHost()) return 'Resolve';
       return 'AE';
-    },
-
-    applyHostTheme: function () {
-      var theme = this.settings.theme === 'light' ? 'light' : 'dark';
-      try {
-        var env = null;
-        if (window.csInterface && window.csInterface.getHostEnvironment) {
-          env = window.csInterface.getHostEnvironment();
-        } else if (window.__adobe_cep__ && window.__adobe_cep__.getHostEnvironment) {
-          env = JSON.parse(window.__adobe_cep__.getHostEnvironment() || '{}');
-        }
-        var bg = env && env.appSkinInfo && env.appSkinInfo.panelBackgroundColor && env.appSkinInfo.panelBackgroundColor.color;
-        if (bg && typeof bg.red === 'number' && typeof bg.green === 'number' && typeof bg.blue === 'number') {
-          var lum = (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue);
-          theme = lum >= 145 ? 'light' : 'dark';
-        }
-      } catch (e) {}
-      document.documentElement.setAttribute('data-theme', theme);
-      this.settings.theme = theme;
-      if (theme === 'light') {
-        if (document.documentElement.style && document.documentElement.style.removeProperty) {
-          document.documentElement.style.removeProperty('--bg-accent');
-        }
-      } else if (this.settings.backgroundGradient && document.documentElement.style && document.documentElement.style.setProperty) {
-        document.documentElement.style.setProperty('--bg-accent', this.settings.backgroundGradient);
-      }
-    },
-
-    bindHostThemeListener: function () {
-      var s = this;
-      try {
-        if (window.__adobe_cep__ && window.__adobe_cep__.addEventListener) {
-          window.__adobe_cep__.addEventListener('com.adobe.csxs.events.ThemeColorChanged', function () {
-            s.applyHostTheme();
-          });
-        }
-      } catch (e) {}
     },
 
     applyHostBranding: function () {
@@ -968,11 +929,7 @@
       document.documentElement.style.setProperty('--accent-rgb', rgb.r + ', ' + rgb.g + ', ' + rgb.b);
       var relLum = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) / 255;
       document.documentElement.style.setProperty('--accent-contrast', relLum >= 0.55 ? '#0b0f0d' : '#ffffff');
-      if (this.settings.theme === 'light') {
-        if (document.documentElement.style && document.documentElement.style.removeProperty) {
-          document.documentElement.style.removeProperty('--bg-accent');
-        }
-      } else if (this.settings.backgroundGradient) {
+      if (this.settings.backgroundGradient) {
         document.documentElement.style.setProperty('--bg-accent', this.settings.backgroundGradient);
       }
 
@@ -1585,7 +1542,6 @@
         theme: 'dark'
       };
 
-      this.applyHostTheme();
       this.applyAccentColor(this.settings.accentColor, this.settings.backgroundGradient);
       this.applyBackgroundMedia();
       this.applyTimestampVisibility(true);

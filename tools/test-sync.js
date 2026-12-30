@@ -1389,23 +1389,14 @@ function testResolveHostToolsPanelGuards() {
   assert.strictEqual(tools._shouldRenderFromAe(), true);
 }
 
-function testLightThemeBgAccentAndCss() {
+function testAccentContrastAndCepFallbacks() {
   const context = makeContext();
   const inlineProps = {};
-  const attrs = {};
   context.document.documentElement = {
     style: {
       setProperty(k, v) { inlineProps[k] = v; },
       removeProperty(k) { delete inlineProps[k]; }
-    },
-    setAttribute(k, v) { attrs[k] = v; }
-  };
-  let hostBg = { red: 220, green: 220, blue: 220 };
-  context.window.__adobe_cep__ = {
-    getHostEnvironment: () => JSON.stringify({
-      appId: 'AEFT',
-      appSkinInfo: { panelBackgroundColor: { color: hostBg } }
-    })
+    }
   };
   context.window.addEventListener = (event, done) => {
     if (event === 'DOMContentLoaded') done();
@@ -1413,30 +1404,17 @@ function testLightThemeBgAccentAndCss() {
   load(context, 'AMVerge/js/main.js', (source) => source.replace('App.init();', ''));
   const app = context.window.App;
 
-  inlineProps['--bg-accent'] = '#001a00';
-  app.applyHostTheme();
-  assert.strictEqual(attrs['data-theme'], 'light');
-  assert.strictEqual(app.settings.theme, 'light');
-  assert.strictEqual(inlineProps['--bg-accent'], undefined);
-
   app.applyAccentColor('#22c55e', '#001a00');
-  assert.strictEqual(inlineProps['--bg-accent'], undefined);
-
-  hostBg = { red: 30, green: 30, blue: 30 };
-  app.applyHostTheme();
-  assert.strictEqual(attrs['data-theme'], 'dark');
+  assert.strictEqual(inlineProps['--accent-contrast'], '#0b0f0d');
   assert.strictEqual(inlineProps['--bg-accent'], '#001a00');
 
-  hostBg = { red: 235, green: 235, blue: 235 };
-  app.applyHostTheme();
-  assert.strictEqual(attrs['data-theme'], 'light');
-  assert.strictEqual(inlineProps['--bg-accent'], undefined);
+  app.applyAccentColor('#1d4ed8', '#001028');
+  assert.strictEqual(inlineProps['--accent-contrast'], '#ffffff');
+  assert.strictEqual(inlineProps['--bg-accent'], '#001028');
 
   const baseCss = fs.readFileSync(path.join(ROOT, 'AMVerge/css/base.css'), 'utf8');
-  assert.strictEqual(/html\[data-theme="light"\]\s+\.button\s*\{/.test(baseCss), false);
-  assert.ok(baseCss.includes('--button-bg:'));
-  assert.ok(baseCss.includes('html[data-theme="light"] .button-accent'));
-  assert.ok(baseCss.includes('html[data-theme="light"] .button-danger'));
+  assert.ok(baseCss.includes('--accent-contrast:'));
+  assert.strictEqual(baseCss.includes('html[data-theme="light"]'), false);
 
   for (const rel of ['AMVerge/css/console.css', 'AMVerge/css/history.css', 'AMVerge/css/setup.css']) {
     const css = fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -1484,7 +1462,7 @@ const tests = [
   testExtendScriptTrimming,
   testPremiereSelection,
   testResolveHostToolsPanelGuards,
-  testLightThemeBgAccentAndCss,
+  testAccentContrastAndCepFallbacks,
   testToolsSetupHideCancelsInFlightProbes,
   testSetupAndRuntime,
   testCliCandidateFallback,
