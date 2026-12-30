@@ -23,8 +23,6 @@
   var _lastClickedIdx = -1;
   var _lastClickedGrid = null;
   var _flowFrom = null;
-  var _flowMotion = null;
-  var _flowMotionSeq = 0;
   var _addFiles = [];
   var _pendingActionAfterDbPrompt = null;
   var _ctxHit = null;
@@ -50,19 +48,8 @@
   var _hoverVideo = null;
   var _hoverTimer = null;
   var _dbFilterQuery = '';
-  var _motionFilterOpen = false;
   var _memActionBusy = false;
   var _standbyInFlight = false;
-  var _daemonState = {
-    running: false,
-    loaded: false,
-    standby: false,
-    loading: false,
-    device: 'auto',
-    backend: null,
-    deviceName: null,
-    decodeBackends: []
-  };
   var _dragDepth = 0;
   var _dropTargetDbEl = null;
   var _pendingDropFiles = null;
@@ -329,135 +316,8 @@
     return _fmtTime(diff);
   }
 
-  function _formatBytes(n) {
-    var num = Number(n);
-    if (!isFinite(num) || num <= 0) return '0 B';
-    if (window.FileSystem && typeof window.FileSystem.formatBytes === 'function') {
-      return window.FileSystem.formatBytes(num);
-    }
-    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    var idx = 0;
-    while (num >= 1024 && idx < units.length - 1) {
-      num = num / 1024;
-      idx++;
-    }
-    return (idx >= 2 ? num.toFixed(1).replace(/\.0$/, '') : Math.round(num)) + ' ' + units[idx];
-  }
-
-  function _backendLabel(backend) {
-    var b = String(backend || '').toLowerCase();
-    if (b === 'cuda') return 'CUDA';
-    if (b === 'rocm') return 'ROCm';
-    if (b === 'mps') return 'MPS';
-    if (b === 'xpu') return 'XPU';
-    if (b === 'dml' || b === 'directml') return 'DML';
-    if (b === 'cpu') return 'CPU';
-    return 'AI On';
-  }
-
-  function _backendShort(backend) {
-    var b = String(backend || '').toLowerCase();
-    return b === 'cpu' ? 'CPU' : 'GPU';
-  }
-
   function _isDaemonBusy() {
     return !!(_memActionBusy || (window.ScoutHandler && typeof window.ScoutHandler.isBusy === 'function' && window.ScoutHandler.isBusy()));
-  }
-
-  function _updateDaemonState(st) {
-    if (!st || typeof st !== 'object') return;
-    _daemonState = {
-      running: !!st.running,
-      loaded: !!st.loaded,
-      standby: !!st.standby,
-      loading: !!st.loading,
-      device: st.device || _daemonState.device || 'auto',
-      backend: st.backend !== undefined ? st.backend : _daemonState.backend,
-      deviceName: st.deviceName !== undefined ? st.deviceName : _daemonState.deviceName,
-      decodeBackends: Array.isArray(st.decodeBackends) ? st.decodeBackends.slice() : (_daemonState.decodeBackends || [])
-    };
-    _renderDaemonStatus();
-  }
-
-  function _renderDaemonStatus() {
-    var st = _daemonState;
-    var pill = _$('scoutMemPill');
-    var fullEl = _$('scoutMemLblFull');
-    var shortEl = _$('scoutMemLblShort');
-    var popStatus = _$('scoutPopMemStatus');
-    var standbyBtn = _$('scoutPopStandbyBtn');
-    var unloadBtn = _$('scoutPopUnloadBtn');
-
-    var isLoading = !!st.loading;
-    var isStandby = !isLoading && !!(st.running && st.loaded && st.standby);
-    var isActive = !isLoading && !!(st.running && st.loaded && !st.standby);
-    var backend = String(st.backend || '').toLowerCase();
-    var isCpu = backend === 'cpu';
-    var busy = _isDaemonBusy();
-
-    var stateClass = 'is-off';
-    var fullTxt = 'AI Off';
-    var shortTxt = 'Off';
-    var statusCaption = 'AI model unloaded';
-
-    if (isLoading) {
-      stateClass = 'is-loading';
-      fullTxt = 'Loading...';
-      shortTxt = '...';
-      statusCaption = 'Loading AI model...';
-    } else if (isStandby) {
-      stateClass = 'is-standby';
-      fullTxt = 'Standby';
-      shortTxt = 'RAM';
-      statusCaption = 'Standby in RAM (VRAM free)';
-    } else if (isActive) {
-      stateClass = 'is-active';
-      fullTxt = _backendLabel(backend);
-      shortTxt = _backendShort(backend);
-      if (st.deviceName) {
-        statusCaption = 'Active: ' + st.deviceName + (backend ? ' (' + _backendLabel(backend) + ')' : '');
-      } else {
-        statusCaption = 'Active (' + _backendLabel(backend) + ')';
-      }
-    }
-
-    if (pill) {
-      pill.classList.remove('is-off', 'is-loading', 'is-standby', 'is-active');
-      pill.classList.add(stateClass);
-      var tipParts = [];
-      if (st.deviceName) {
-        tipParts.push(st.deviceName + (backend ? ' (' + _backendLabel(backend) + ')' : ''));
-      } else if (backend) {
-        tipParts.push(_backendLabel(backend));
-      }
-      if (st.decodeBackends && st.decodeBackends.length) {
-        tipParts.push('decode: ' + st.decodeBackends.join(', '));
-      }
-      if (isLoading) {
-        tipParts.push('Loading AI model...');
-      } else if (isActive) {
-        tipParts.push(isCpu ? 'Active on CPU - Click to unload' : 'Active in VRAM - Click to unload');
-      } else if (isStandby) {
-        tipParts.push('In RAM standby (VRAM free) - Click to unload');
-      } else {
-        tipParts.push('AI model unloaded - Click for settings');
-      }
-      pill.title = tipParts.join(' \u00b7 ');
-    }
-    if (fullEl) fullEl.textContent = fullTxt;
-    if (shortEl) shortEl.textContent = shortTxt;
-    if (popStatus) {
-      popStatus.textContent = statusCaption;
-      popStatus.title = statusCaption;
-    }
-    if (standbyBtn) {
-      standbyBtn.disabled = busy || !isActive || isCpu;
-      standbyBtn.textContent = _memActionBusy ? 'Working...' : 'Standby';
-    }
-    if (unloadBtn) {
-      unloadBtn.disabled = busy || (!isActive && !isStandby);
-      unloadBtn.textContent = _memActionBusy ? 'Working...' : 'Unload';
-    }
   }
 
   function _formatUpgradeSuccessToast(res) {
@@ -475,100 +335,6 @@
     var nr = _normPath(root);
     var np = _normPath(dbPath);
     return !!nr && np.indexOf(nr + '/') === 0;
-  }
-
-  function _mountMotionFilterBar() {
-    var bar = _$('scoutMotionFilterBar');
-    if (!bar) return;
-    if (_mode === 'flow') {
-      var flowTop = _$('scoutFlowTop');
-      var playerWrap = _$('scoutFlowPlayerWrap');
-      if (flowTop && playerWrap && bar.parentNode !== flowTop) {
-        flowTop.insertBefore(bar, playerWrap);
-      }
-    } else {
-      var searchView = _$('scoutSearchView');
-      var refBar = _$('scoutRefImgBar');
-      if (searchView && refBar && bar.parentNode !== searchView) {
-        searchView.insertBefore(bar, refBar);
-      }
-    }
-  }
-
-  function _syncMotionFilterUI() {
-    var store = window.ScoutStore.get();
-    var subjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
-    var incUnclear = !!(store.settings && store.settings.includeUnclear);
-    var hasFilter = subjects.length > 0;
-
-    var bar = _$('scoutMotionFilterBar');
-    if (bar) {
-      _mountMotionFilterBar();
-      bar.style.display = _motionFilterOpen ? 'flex' : 'none';
-      var chips = bar.querySelectorAll('.scout-motion-chip');
-      for (var i = 0; i < chips.length; i++) {
-        var subj = chips[i].getAttribute('data-subject');
-        chips[i].classList.toggle('active', subjects.indexOf(subj) !== -1);
-      }
-    }
-    var incChk = _$('scoutIncludeUnclearChk');
-    if (incChk) incChk.checked = incUnclear;
-    var clrBtn = _$('scoutMotionClearBtn');
-    if (clrBtn) clrBtn.disabled = !hasFilter && !incUnclear;
-
-    var btnIds = ['scoutMotionFilterBtn', 'scoutFlowMotionFilterBtn'];
-    for (var b = 0; b < btnIds.length; b++) {
-      var btn = _$(btnIds[b]);
-      if (!btn) continue;
-      btn.classList.toggle('is-open', _motionFilterOpen);
-      btn.classList.toggle('has-filter', hasFilter);
-      btn.setAttribute('aria-expanded', _motionFilterOpen ? 'true' : 'false');
-    }
-  }
-
-  function _renderFlowMotionBar(loading) {
-    var bar = _$('scoutFlowMotionBar');
-    var txt = _$('scoutFlowMotionText');
-    var btn = _$('scoutMatchMotionBtn');
-    if (!bar || !txt || !btn) return;
-    if (!_flowFrom || !_flowFrom.path) {
-      bar.style.display = 'none';
-      bar.title = '';
-      txt.textContent = '';
-      btn.style.display = 'none';
-      return;
-    }
-    if (loading && !_flowMotion) {
-      bar.style.display = 'flex';
-      bar.title = '';
-      txt.textContent = 'Reading clip motion...';
-      btn.style.display = 'none';
-      return;
-    }
-    if (!_flowMotion || !_flowMotion.end) {
-      bar.style.display = 'none';
-      bar.title = '';
-      txt.textContent = '';
-      btn.style.display = 'none';
-      return;
-    }
-    var end = _flowMotion.end;
-    var parts = [];
-    var subjStr = _subjectArrow(end.subject);
-    if (end.subject === 'still') subjStr += ' still';
-    else if (end.subject === 'unclear') subjStr += ' unclear';
-    else if (end.speed) subjStr += ' ' + end.speed;
-    parts.push(subjStr);
-    if (end.camera && end.camera !== 'unclear') {
-      parts.push(_cameraLabel(end.camera));
-    }
-    txt.textContent = 'Ends: ' + parts.join(' \u00b7 ');
-    var tips = [];
-    if (_flowMotion.start) tips.push('Starts: ' + _describeMotion(_flowMotion.start));
-    tips.push('Ends: ' + _describeMotion(end));
-    bar.title = tips.join('\n');
-    bar.style.display = 'flex';
-    btn.style.display = (end.subject && end.subject !== 'unclear') ? '' : 'none';
   }
 
   function _scheduleAutoRerun(delayMs) {
@@ -622,22 +388,6 @@
       if (h.motion.end) lines.push('Ends: ' + _describeMotion(h.motion.end));
     }
     return lines.join('\n');
-  }
-
-  function _buildHitMotionBadge(h) {
-    if (!h || !h.motion || !h.motion.start) return '';
-    var start = h.motion.start;
-    if (!start.subject || start.subject === 'unclear') return '';
-    var badge = _subjectArrow(start.subject);
-    var cam = String(start.camera || '');
-    if (cam.indexOf('pan-') === 0) {
-      badge += ' pan ' + _subjectArrow(cam.slice(4));
-    } else if (cam === 'zoom-in') {
-      badge += ' zoom+';
-    } else if (cam === 'zoom-out') {
-      badge += ' zoom-';
-    }
-    return badge;
   }
 
   function _hitId(hit) {
@@ -785,18 +535,7 @@
     var custom = _$('scoutTopKCustom');
     if (custom) custom.value = topK;
     var hideChk = _$('scoutHideSimilarChk');
-    var hideSimilar = store.settings.hideSimilarScenes !== false;
-    if (hideChk) hideChk.checked = hideSimilar;
-    var dedupWrap = _$('scoutDedupWrap');
-    var dedupSlider = _$('scoutDedupSlider');
-    var dedupVal = _$('scoutDedupVal');
-    var simThresh = (typeof store.settings.similarThreshold === 'number' && !isNaN(store.settings.similarThreshold))
-      ? store.settings.similarThreshold
-      : 0.90;
-    simThresh = Math.max(0.75, Math.min(0.98, simThresh));
-    if (dedupWrap) dedupWrap.style.display = hideSimilar ? 'flex' : 'none';
-    if (dedupSlider) dedupSlider.value = simThresh.toFixed(2);
-    if (dedupVal) dedupVal.textContent = Math.round(simThresh * 100) + '%';
+    if (hideChk) hideChk.checked = store.settings.hideSimilarScenes !== false;
     var edgeChk = _$('scoutSkipEdgesChk');
     if (edgeChk) edgeChk.checked = !!store.settings.skipEpisodeEdges;
     var qSel = _$('scoutQualitySelect');
@@ -810,8 +549,6 @@
     if (dSel) {
       _setDeviceSelectValue(dSel, _getDevice());
     }
-    _renderDaemonStatus();
-    _syncMotionFilterUI();
   }
 
   function _setDeviceSelectValue(sel, val) {
@@ -864,9 +601,6 @@
         return;
       }
       var devices = (res && res.devices) || [];
-      if (window.SettingsPanel && typeof window.SettingsPanel.populateScoutDevices === 'function') {
-        window.SettingsPanel.populateScoutDevices(devices);
-      }
       var sel = _$('scoutDeviceSelect');
       if (!sel) return;
       var cur = _getDevice();
@@ -944,9 +678,6 @@
       var nameEsc = _esc(name);
       var vidCount = _esc(String(Number(db.videoCount) || 0));
       var scnCount = _esc(String(Number(db.sceneCount) || 0));
-      var sizePart = (typeof db.sizeBytes === 'number' && db.sizeBytes > 0)
-        ? (' &middot; ' + _esc(_formatBytes(db.sizeBytes)))
-        : '';
 
       html += '<div class="scout-db-item' + (isSel ? ' selected' : '') + (isExp ? ' expanded' : '') + '" data-db-path="' + pEsc + '" data-db-ready="' + (_isDbReady(db) ? '1' : '0') + '">';
       html += '  <div class="scout-db-row">';
@@ -958,7 +689,7 @@
       html += '    <button type="button" class="scout-icon-btn scout-db-more-btn" title="Collection actions" aria-label="Actions for ' + nameEsc + '" data-action="db-menu" data-path="' + pEsc + '"><svg class="icon"><use href="#icon-scout-dots"/></svg></button>';
       html += '  </div>';
       html += '  <div class="scout-db-meta">';
-      html += '    <span class="scout-db-meta-counts">' + vidCount + ' vids &middot; ' + scnCount + ' scenes' + sizePart + '</span>';
+      html += '    <span class="scout-db-meta-counts">' + vidCount + ' vids &middot; ' + scnCount + ' scenes</span>';
       if (needsUpgrade) {
         html += '    <button type="button" class="scout-db-badge-warn" data-action="upgrade-db" data-path="' + pEsc + '">v' + _esc(String(db.schemaVersion || 3)) + ' Upgrade</button>';
       } else if (unsupported) {
@@ -980,13 +711,10 @@
             var vpEsc = _esc(v.filepath);
             var vnEsc = _esc(v.name || _basename(v.filepath));
             var vidIdEsc = _esc(String(v.id));
-            var countTxt = v.status === 'indexing' ? '...' : String(Number(v.sceneCount) || 0);
             var eyeIcon = hidden ? '#icon-scout-eye-slash' : '#icon-scout-eye';
             var eyeTitle = hidden ? 'Show in search' : 'Hide from search';
             html += '    <div class="scout-video-row' + (hidden ? ' hidden-video' : '') + '">';
             html += '      <span class="scout-video-name" title="' + vpEsc + '">' + vnEsc + '</span>';
-            html += '      <span class="scout-video-count" title="' + _esc(countTxt + ' scenes') + '">' + _esc(countTxt) + '</span>';
-            html += '      <button type="button" class="scout-icon-btn" title="Reveal source file" aria-label="Reveal ' + vnEsc + '" data-action="reveal-video" data-path="' + vpEsc + '"><svg class="icon"><use href="#icon-folder-open"/></svg></button>';
             html += '      <button type="button" class="scout-icon-btn" title="' + eyeTitle + '" aria-label="' + eyeTitle + ' ' + vnEsc + '" data-action="hide-video" data-path="' + vpEsc + '"><svg class="icon"><use href="' + eyeIcon + '"/></svg></button>';
             html += '      <button type="button" class="scout-icon-btn" title="Remove video" aria-label="Remove ' + vnEsc + '" data-action="delete-video" data-path="' + pEsc + '" data-vid-id="' + vidIdEsc + '"><svg class="icon"><use href="#icon-x"/></svg></button>';
             html += '    </div>';
@@ -999,29 +727,10 @@
     list.innerHTML = html;
   }
 
-  function _updateGridTightClass(grid) {
-    if (!grid) return;
-    var first = grid.querySelector('.clip-wrapper');
-    var cardW = 0;
-    if (first && first.offsetWidth > 0) {
-      cardW = first.offsetWidth;
-    } else if (grid.clientWidth > 0) {
-      var cols = window.ScoutStore.get().settings.gridCols || 0;
-      if (cols > 0) {
-        cardW = (grid.clientWidth - (cols - 1) * 8) / cols;
-      } else {
-        var estCols = Math.max(1, Math.floor((grid.clientWidth + 8) / 148));
-        cardW = (grid.clientWidth - (estCols - 1) * 8) / estCols;
-      }
-    }
-    grid.classList.toggle('scout-grid-tight', cardW > 0 && cardW <= 145);
-  }
-
   function _applyGridCols(grid) {
     if (!grid) return;
     var cols = window.ScoutStore.get().settings.gridCols || 0;
     grid.style.gridTemplateColumns = cols > 0 ? ('repeat(' + cols + ', minmax(0, 1fr))') : '';
-    _updateGridTightClass(grid);
   }
 
   function _hitStartSec(h) {
@@ -1099,13 +808,12 @@
     if (typeof h.score === 'number') {
       scoreHtml = _esc(Math.round(h.score * 100) + '%');
       if (h.scoreKind === 'hybrid' && typeof h.textScore === 'number' && typeof h.imageScore === 'number') {
-        scoreHtml += '<span class="scout-score-detail">' + _esc(' (T:' + Math.round(h.textScore * 100) + ' I:' + Math.round(h.imageScore * 100) + ')') + '</span>';
+        scoreHtml += _esc(' (T:' + Math.round(h.textScore * 100) + ' I:' + Math.round(h.imageScore * 100) + ')');
       }
     }
     var timeLbl = _fmtTime(_hitStartSec(h)) + ' - ' + _fmtTime(_hitEndSec(h));
     var showTime = !(window.App && window.App.settings && window.App.settings.showClipTimestamps === false);
     var titleEsc = _esc(_buildHitTitle(h));
-    var motionBadge = _buildHitMotionBadge(h);
 
     var html = '<div class="clip-wrapper' + (sel ? ' selected' : '') + '" tabindex="0" data-hit-idx="' + i + '" data-grid="' + safeGrid + '" title="' + titleEsc + '"';
     html += ' onclick="ScoutPanel.onHitClick(event, ' + i + ', \'' + safeGrid + '\')"';
@@ -1120,7 +828,6 @@
       html += '  <div class="scout-thumb-placeholder" data-fallback-idx="' + i + '"><svg class="icon"><use href="#icon-video"/></svg></div>';
     }
     if (scoreHtml) html += '  <span class="scout-hit-score">' + scoreHtml + '</span>';
-    if (motionBadge) html += '  <span class="scout-hit-motion">' + _esc(motionBadge) + '</span>';
     html += '  <div class="clip-overlay"' + (showTime ? '' : ' style="display:none"') + '><span class="clip-time">' + _esc(timeLbl) + '</span></div>';
     html += '  <div class="clip-selection"></div>';
     html += '  <button type="button" class="scout-hit-import-btn" onclick="event.stopPropagation();ScoutPanel.importSingleHit(' + i + ', \'' + safeGrid + '\')" ondblclick="event.stopPropagation()">Import</button>';
@@ -1764,14 +1471,14 @@
       _dropTargetDbEl = null;
     }
     var overlay = _$('scoutDropOverlay');
-    var pill = _$('scoutDropPill');
+    var lbl = _$('scoutDropLabel');
     if (row) {
       _dropTargetDbEl = row;
       row.classList.add('is-drop-target');
       if (overlay) overlay.style.display = 'none';
       return;
     }
-    if (pill) pill.textContent = _detectDragHint(e);
+    if (lbl) lbl.textContent = _detectDragHint(e);
     if (overlay) overlay.style.display = 'flex';
   }
 
@@ -1883,15 +1590,6 @@
         window.CustomSelect.enhanceAll();
       }
 
-      if (window.ScoutHandler && typeof window.ScoutHandler.onDaemonStateChange === 'function') {
-        window.ScoutHandler.onDaemonStateChange(function (st) {
-          _updateDaemonState(st);
-        });
-      }
-      if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
-        _updateDaemonState(window.ScoutHandler.getDaemonState());
-      }
-
       var sb = _$('scoutSidebar');
       if (sb && window.innerWidth <= 600) {
         sb.classList.add('collapsed');
@@ -1916,9 +1614,7 @@
             e.stopPropagation();
             window.ScoutPanel.openDbContextMenu(e, p, el);
           } else if (act === 'upgrade-db') window.ScoutPanel.upgradeDb(p);
-          else if (act === 'reveal-video') {
-            if (window.FileSystem && window.FileSystem.revealInExplorer) window.FileSystem.revealInExplorer(p);
-          } else if (act === 'hide-video') window.ScoutPanel.toggleHideVideo(p);
+          else if (act === 'hide-video') window.ScoutPanel.toggleHideVideo(p);
           else if (act === 'delete-video') window.ScoutPanel.deleteVideo(p, Number(el.getAttribute('data-vid-id')));
         });
         dbList.addEventListener('contextmenu', function (e) {
@@ -2035,8 +1731,7 @@
         if (dbCtx && dbCtx.style.display !== 'none') dbCtx.style.display = 'none';
         var pop = _$('scoutSettingsPopover');
         var btn = _$('scoutSettingsBtn');
-        var pill = _$('scoutMemPill');
-        if (pop && pop.style.display !== 'none' && !pop.contains(e.target) && (!btn || !btn.contains(e.target)) && (!pill || !pill.contains(e.target))) {
+        if (pop && pop.style.display !== 'none' && !pop.contains(e.target) && (!btn || !btn.contains(e.target))) {
           pop.style.display = 'none';
         }
       });
@@ -2140,11 +1835,6 @@
         })(scrollIds[s]);
       }
 
-      window.addEventListener('resize', function () {
-        _updateGridTightClass(_$('scoutResultsGrid'));
-        _updateGridTightClass(_$('scoutFlowResultsGrid'));
-      });
-
       window.addEventListener('beforeunload', _cleanupAllPastedTempFiles);
 
       this.syncVisibility();
@@ -2160,12 +1850,6 @@
       this.refreshDatabases();
       _populateGpuDevices();
       _syncSettingsUI();
-      _renderFlowMotionBar(false);
-      if (window.ScoutHandler && typeof window.ScoutHandler.daemonStatus === 'function') {
-        window.ScoutHandler.daemonStatus(function (err, st) {
-          if (!err && st) _updateDaemonState(st);
-        });
-      }
     },
 
     onDeactivate: function () {
@@ -2186,16 +1870,13 @@
       if (window.ScoutHandler && typeof window.ScoutHandler.standbyModel === 'function' && !_memActionBusy && !_standbyInFlight) {
         var st = typeof window.ScoutHandler.getDaemonState === 'function'
           ? window.ScoutHandler.getDaemonState()
-          : _daemonState;
+          : null;
         var backend = String((st && st.backend) || '').toLowerCase();
         var busy = typeof window.ScoutHandler.isBusy === 'function' && window.ScoutHandler.isBusy();
         if (st && st.running && st.loaded && !st.standby && backend !== 'cpu' && !busy) {
           _standbyInFlight = true;
           window.ScoutHandler.standbyModel(function () {
             _standbyInFlight = false;
-            if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
-              _updateDaemonState(window.ScoutHandler.getDaemonState());
-            }
           });
         }
       }
@@ -2204,14 +1885,6 @@
     onAutoUpgradeEnabled: function () {
       _upgradeAttempted = {};
       _enqueueAutoUpgrades(_databases);
-    },
-
-    syncSettingsFromApp: function () {
-      _syncSettingsUI();
-    },
-
-    refreshGpuDevices: function () {
-      _populateGpuDevices();
     },
 
     syncVisibility: function () {
@@ -2227,7 +1900,6 @@
     resetState: function () {
       _searchSeq++;
       _flowSearchSeq++;
-      _flowMotionSeq++;
       if (_autoRerunTimer) {
         clearTimeout(_autoRerunTimer);
         _autoRerunTimer = null;
@@ -2248,7 +1920,6 @@
       _flowResults = [];
       _clearSelectionState();
       _flowFrom = null;
-      _flowMotion = null;
       _addFiles = [];
       _pendingActionAfterDbPrompt = null;
       _ctxHit = null;
@@ -2266,20 +1937,9 @@
       _searchHasRun = false;
       _indexingDbPath = null;
       _dbFilterQuery = '';
-      _motionFilterOpen = false;
       _memActionBusy = false;
       _standbyInFlight = false;
       _pendingDropFiles = null;
-      _daemonState = {
-        running: false,
-        loaded: false,
-        standby: false,
-        loading: false,
-        device: 'auto',
-        backend: null,
-        deviceName: null,
-        decodeBackends: []
-      };
 
       var inp = _$('scoutSearchInput');
       if (inp) inp.value = '';
@@ -2334,7 +1994,6 @@
       _setStatus('', false, false);
       _setStatus('', false, true);
       this._syncRefImgUI();
-      _renderFlowMotionBar(false);
       _syncHeroState();
       this.setMode('search');
       _syncSettingsUI();
@@ -2507,9 +2166,6 @@
       if (fBtn) fBtn.classList.toggle('active', _mode === 'flow');
       if (sView) sView.style.display = _mode === 'search' ? '' : 'none';
       if (fView) fView.style.display = _mode === 'flow' ? '' : 'none';
-      _syncMotionFilterUI();
-      _renderFlowMotionBar(false);
-      _updateGridTightClass(_$(_mode === 'flow' ? 'scoutFlowResultsGrid' : 'scoutResultsGrid'));
     },
 
     setDbFilter: function (val) {
@@ -2694,8 +2350,6 @@
         _stopHoverPreview();
         _clearSelectionState();
         var store = window.ScoutStore.get();
-        var startSubjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
-        var simThresh = (store.settings && typeof store.settings.similarThreshold === 'number') ? store.settings.similarThreshold : 0.90;
         _setStatus('', false, false);
         _showLoadingState('scoutResultsGrid', 'Searching scenes...', 'Matching against selected collections');
         window.ScoutHandler.search({
@@ -2707,9 +2361,6 @@
           topK: store.settings.topK || 24,
           skipEdgesMs: store.settings.skipEpisodeEdges ? 150000 : 0,
           hideSimilar: store.settings.hideSimilarScenes !== false,
-          similarThreshold: simThresh,
-          startSubjects: startSubjects,
-          includeUnclear: !!(store.settings && store.settings.includeUnclear),
           device: _getDevice(),
           onProgress: function (p) {
             if (seq !== _searchSeq) return;
@@ -2748,8 +2399,6 @@
 
     setFlowClip: function (flowObj) {
       _flowFrom = flowObj;
-      _flowMotion = null;
-      var mSeq = ++_flowMotionSeq;
       var nameEl = _$('scoutFlowClipName');
       var vid = _$('scoutFlowVideo');
       var ph = _$('scoutFlowPlaceholder');
@@ -2774,57 +2423,7 @@
         vid.style.display = 'block';
       }
       if (ph) ph.style.display = 'none';
-      if (window.ScoutHandler && typeof window.ScoutHandler.clipMotion === 'function') {
-        _renderFlowMotionBar(true);
-        window.ScoutHandler.clipMotion(flowObj.path, {
-          startMs: flowObj.startMs,
-          endMs: flowObj.endMs
-        }, function (err, motion) {
-          if (mSeq !== _flowMotionSeq) return;
-          if (!err && motion) _flowMotion = motion;
-          _renderFlowMotionBar(false);
-        });
-      } else {
-        _renderFlowMotionBar(false);
-      }
       this.runFlowSearch();
-    },
-
-    matchFlowMotion: function () {
-      if (!_flowMotion || !_flowMotion.end || !_flowMotion.end.subject || _flowMotion.end.subject === 'unclear') return;
-      window.ScoutStore.updateSettings({ startSubjects: [_flowMotion.end.subject] });
-      _motionFilterOpen = true;
-      _syncMotionFilterUI();
-      this.runFlowSearch();
-    },
-
-    toggleMotionFilter: function () {
-      _motionFilterOpen = !_motionFilterOpen;
-      _syncMotionFilterUI();
-    },
-
-    toggleStartSubject: function (subject) {
-      if (!subject) return;
-      var store = window.ScoutStore.get();
-      var cur = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects.slice() : [];
-      var idx = cur.indexOf(subject);
-      if (idx === -1) cur.push(subject);
-      else cur.splice(idx, 1);
-      window.ScoutStore.updateSettings({ startSubjects: cur });
-      _syncMotionFilterUI();
-      _scheduleAutoRerun(0);
-    },
-
-    toggleIncludeUnclear: function (checked) {
-      window.ScoutStore.updateSettings({ includeUnclear: !!checked });
-      _syncMotionFilterUI();
-      _scheduleAutoRerun(0);
-    },
-
-    clearMotionFilter: function () {
-      window.ScoutStore.updateSettings({ startSubjects: [], includeUnclear: false });
-      _syncMotionFilterUI();
-      _scheduleAutoRerun(0);
     },
 
     runFlowSearch: function () {
@@ -2844,8 +2443,6 @@
         _stopHoverPreview();
         _clearSelectionState();
         var store = window.ScoutStore.get();
-        var startSubjects = (store.settings && Array.isArray(store.settings.startSubjects)) ? store.settings.startSubjects : [];
-        var simThresh = (store.settings && typeof store.settings.similarThreshold === 'number') ? store.settings.similarThreshold : 0.90;
         _setStatus('', false, true);
         _showLoadingState('scoutFlowResultsGrid', 'Matching follow-up scenes...', 'Analyzing motion & visual continuity');
         window.ScoutHandler.search({
@@ -2855,9 +2452,6 @@
           topK: store.settings.topK || 24,
           skipEdgesMs: store.settings.skipEpisodeEdges ? 150000 : 0,
           hideSimilar: store.settings.hideSimilarScenes !== false,
-          similarThreshold: simThresh,
-          startSubjects: startSubjects,
-          includeUnclear: !!(store.settings && store.settings.includeUnclear),
           flowFrom: flowRef,
           device: _getDevice(),
           onProgress: function (p) {
@@ -2877,10 +2471,6 @@
               _setStatus(err.message || 'Flow search failed', true, true);
             }
             return;
-          }
-          if (res && res.flow) {
-            _flowMotion = res.flow;
-            _renderFlowMotionBar(false);
           }
           _flowResults = (res && res.results) || [];
           _clearSelectionState();
@@ -3168,31 +2758,11 @@
       var needsUpgrade = db.schemaStatus === 'needs_upgrade';
       var addBtn = _$('scoutDbCtxAdd');
       var relinkBtn = _$('scoutDbCtxRelink');
-      var thumbsBtn = _$('scoutDbCtxThumbs');
-      var motionBtn = _$('scoutDbCtxMotion');
-      var toggleBtn = _$('scoutDbCtxToggleAll');
       var upgradeBtn = _$('scoutDbCtxUpgrade');
       var revealBtn = _$('scoutDbCtxReveal');
 
       if (addBtn) addBtn.disabled = !ready;
       if (relinkBtn) relinkBtn.disabled = !ready;
-      if (thumbsBtn) thumbsBtn.disabled = !ready;
-      if (motionBtn) motionBtn.disabled = !ready;
-      if (toggleBtn) {
-        toggleBtn.disabled = !ready;
-        var cachedVids = _videosByDb[_normPath(db.path)];
-        var allHidden = false;
-        if (cachedVids && cachedVids.length) {
-          allHidden = true;
-          for (var vi = 0; vi < cachedVids.length; vi++) {
-            if (!window.ScoutStore.isVideoHidden(cachedVids[vi].filepath)) {
-              allHidden = false;
-              break;
-            }
-          }
-        }
-        toggleBtn.textContent = allHidden ? 'Show All Episodes' : 'Hide All Episodes';
-      }
       if (upgradeBtn) upgradeBtn.style.display = needsUpgrade ? '' : 'none';
       if (revealBtn) {
         var isWin = window.FileSystem && typeof window.FileSystem.isWindows === 'function' && window.FileSystem.isWindows();
@@ -3241,108 +2811,6 @@
         delete _videosByDb[_normPath(dbPath)];
         window.ScoutPanel.refreshDatabases();
       });
-    },
-
-    dbCtxGenerateThumbs: function () {
-      var dbPath = _ctxDbPath;
-      if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.generateThumbnails) return;
-      if (_isDaemonBusy() || _indexingDbPath) {
-        _toast('Wait for the current Scene Scout job to finish first.', 'error');
-        return;
-      }
-      _showProgress('Generating thumbnails...', 0, 100);
-      window.ScoutHandler.generateThumbnails(dbPath, {
-        missingOnly: false,
-        trackActive: true,
-        onProgress: function (p) {
-          _showProgress('Generating thumbnails...', (p && p.done) || 0, (p && p.total) || 100);
-        }
-      }, function (err, res) {
-        _hideProgress();
-        if (err) {
-          if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
-            _toast('Thumbnail generation canceled.', 'info');
-          } else {
-            _toast(err.message || 'Thumbnail generation failed', 'error');
-          }
-          return;
-        }
-        var count = (res && typeof res.generated === 'number') ? res.generated : 0;
-        _toast('Generated ' + count + ' thumbnail' + (count === 1 ? '' : 's') + '.', 'success');
-      });
-    },
-
-    dbCtxBackfillMotion: function () {
-      var dbPath = _ctxDbPath;
-      if (!dbPath || !window.ScoutHandler || !window.ScoutHandler.backfillMotion) return;
-      if (_isDaemonBusy() || _indexingDbPath) {
-        _toast('Wait for the current Scene Scout job to finish first.', 'error');
-        return;
-      }
-      _showProgress('Measuring motion tags...', 0, 100);
-      window.ScoutHandler.backfillMotion(dbPath, {
-        trackActive: true,
-        onProgress: function (p) {
-          _showProgress('Measuring motion tags...', (p && p.done) || 0, (p && p.total) || 100);
-        }
-      }, function (err, res) {
-        _hideProgress();
-        if (err) {
-          if (window.ScoutHandler.isCanceledError && window.ScoutHandler.isCanceledError(err)) {
-            _toast('Motion tagging canceled.', 'info');
-          } else {
-            _toast(err.message || 'Backfill motion failed', 'error');
-          }
-          return;
-        }
-        var count = (res && typeof res.scenes === 'number') ? res.scenes : 0;
-        _toast('Measured motion for ' + count + ' scene' + (count === 1 ? '' : 's') + '.', 'success');
-      });
-    },
-
-    dbCtxToggleAllVideos: function () {
-      var dbPath = _ctxDbPath;
-      if (!dbPath) return;
-      var key = _normPath(dbPath);
-
-      function applyBulk(vids) {
-        if (!vids || !vids.length) {
-          _toast('No videos in this collection.', 'info');
-          return;
-        }
-        var paths = [];
-        var allHidden = true;
-        for (var i = 0; i < vids.length; i++) {
-          if (!vids[i] || !vids[i].filepath) continue;
-          paths.push(vids[i].filepath);
-          if (!window.ScoutStore.isVideoHidden(vids[i].filepath)) allHidden = false;
-        }
-        if (!paths.length) return;
-        var nextHidden = !allHidden;
-        if (window.ScoutStore && typeof window.ScoutStore.setVideosHidden === 'function') {
-          window.ScoutStore.setVideosHidden(paths, nextHidden);
-        } else {
-          for (var j = 0; j < paths.length; j++) {
-            var isH = window.ScoutStore.isVideoHidden(paths[j]);
-            if (isH !== nextHidden) window.ScoutStore.toggleHiddenVideo(paths[j]);
-          }
-        }
-        _renderDatabases();
-        _toast(nextHidden ? ('Hidden all ' + paths.length + ' episodes.') : ('Shown all ' + paths.length + ' episodes.'), 'info');
-      }
-
-      if (_videosByDb[key]) {
-        applyBulk(_videosByDb[key]);
-      } else {
-        window.ScoutHandler.listVideos(dbPath, function (err, vids) {
-          if (err) {
-            _toast(err.message || 'Failed to load videos', 'error');
-            return;
-          }
-          _videosByDb[key] = vids || [];
-          applyBulk(_videosByDb[key]);
-        });
-      }
     },
 
     dbCtxUpgrade: function () {
@@ -3588,16 +3056,6 @@
       _scheduleAutoRerun(0);
     },
 
-    setSimilarThreshold: function (val) {
-      var n = parseFloat(val);
-      if (isNaN(n)) n = 0.90;
-      n = Math.max(0.50, Math.min(0.99, Math.round(n * 100) / 100));
-      window.ScoutStore.updateSettings({ similarThreshold: n });
-      var valEl = _$('scoutDedupVal');
-      if (valEl) valEl.textContent = Math.round(n * 100) + '%';
-      _scheduleAutoRerun(180);
-    },
-
     toggleSkipEdges: function (checked) {
       window.ScoutStore.updateSettings({ skipEpisodeEdges: !!checked });
       _scheduleAutoRerun(0);
@@ -3607,9 +3065,6 @@
       if (window.App && window.App.settings) {
         window.App.settings.scoutIndexingQuality = val;
         if (window.StorageManager) window.StorageManager.saveSettings(window.App.settings);
-        if (window.SettingsPanel && typeof window.SettingsPanel.syncScoutSettings === 'function') {
-          window.SettingsPanel.syncScoutSettings(window.App.settings);
-        }
       }
     },
 
@@ -3617,57 +3072,10 @@
       if (window.App && window.App.settings) {
         window.App.settings.scoutComputeDevice = val;
         if (window.StorageManager) window.StorageManager.saveSettings(window.App.settings);
-        if (window.SettingsPanel && typeof window.SettingsPanel.syncScoutSettings === 'function') {
-          window.SettingsPanel.syncScoutSettings(window.App.settings);
-        }
       }
       if (window.ScoutHandler && window.ScoutHandler.unloadModel && !_isDaemonBusy()) {
         window.ScoutHandler.unloadModel(function () {});
       }
-    },
-
-    onMemPillClick: function () {
-      var st = _daemonState;
-      if (st.loading) {
-        _toast('Scene Scout AI model is loading...', 'info');
-        return;
-      }
-      if (st.running && st.loaded) {
-        this.freeMemory();
-        return;
-      }
-      this.toggleSettingsPopover();
-    },
-
-    standbyMemory: function () {
-      if (!window.ScoutHandler || !window.ScoutHandler.standbyModel) return;
-      if (_isDaemonBusy()) {
-        _toast('Model is busy with an active job.', 'error');
-        return;
-      }
-      _memActionBusy = true;
-      _renderDaemonStatus();
-      window.ScoutHandler.standbyModel(function (err, res) {
-        _memActionBusy = false;
-        if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
-          _updateDaemonState(window.ScoutHandler.getDaemonState());
-        } else {
-          _renderDaemonStatus();
-        }
-        if (err) {
-          _toast(err.message || 'Could not enter standby.', 'error');
-          return;
-        }
-        if (res && res.state === 'busy') {
-          _toast('Cannot enter standby while an indexing job is active.', 'error');
-          return;
-        }
-        if (res && res.state === 'unloaded') {
-          _toast('Scene Scout AI model is already unloaded.', 'info');
-          return;
-        }
-        _toast('AI moved to RAM standby (VRAM freed).', 'success');
-      });
     },
 
     freeMemory: function () {
@@ -3677,14 +3085,8 @@
         return;
       }
       _memActionBusy = true;
-      _renderDaemonStatus();
       window.ScoutHandler.unloadModel(function (err) {
         _memActionBusy = false;
-        if (window.ScoutHandler && typeof window.ScoutHandler.getDaemonState === 'function') {
-          _updateDaemonState(window.ScoutHandler.getDaemonState());
-        } else {
-          _renderDaemonStatus();
-        }
         if (err) {
           _toast(err.code === 'BUSY' ? 'Cannot unload while an indexing job is active.' : (err.message || 'Failed to free AI memory.'), 'error');
           return;

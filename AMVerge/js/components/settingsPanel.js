@@ -50,12 +50,7 @@
       }
       if (this._activeSubTab === 'ai') {
         if (window.ToolsPanel) window.ToolsPanel.refreshPackStatus();
-        if (window.ScoutPanel) {
-          window.ScoutPanel.refreshPackStatus();
-          if (typeof window.ScoutPanel.refreshGpuDevices === 'function') {
-            window.ScoutPanel.refreshGpuDevices();
-          }
-        }
+        if (window.ScoutPanel) window.ScoutPanel.refreshPackStatus();
         this.updateScoutBackupWarn();
       }
       if (this._activeSubTab === 'storage') {
@@ -632,44 +627,10 @@
       fs.childProcess.exec(cmd);
     },
 
-    _setScoutDeviceSelectValue: function (sel, val) {
-      if (!sel) return;
-      var target = val || 'auto';
-      var found = false;
-      for (var i = 0; i < sel.options.length; i++) {
-        if (sel.options[i].value === target) {
-          found = true;
-          break;
-        }
-      }
-      if (!found && target) {
-        var opt = document.createElement('option');
-        opt.value = target;
-        opt.textContent = target;
-        opt.setAttribute('data-scout-placeholder', '1');
-        sel.appendChild(opt);
-      }
-      sel.value = target;
-      if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
-        window.CustomSelect.syncLabel(sel);
-      }
-    },
-
     syncScoutSettings: function (settings) {
       var s = settings || (window.App && window.App.settings) || {};
       var scoutEnableBox = document.getElementById('settingsEnableScout');
       if (scoutEnableBox) scoutEnableBox.checked = s.sceneScoutEnabled !== false;
-      var scoutQualSel = document.getElementById('settingsScoutQuality');
-      if (scoutQualSel) {
-        scoutQualSel.value = s.scoutIndexingQuality || 'balanced';
-        if (window.CustomSelect && typeof window.CustomSelect.syncLabel === 'function') {
-          window.CustomSelect.syncLabel(scoutQualSel);
-        }
-      }
-      var scoutDevSel = document.getElementById('settingsScoutDevice');
-      if (scoutDevSel) {
-        this._setScoutDeviceSelectValue(scoutDevSel, s.scoutComputeDevice || 'auto');
-      }
       var scoutAutoUp = document.getElementById('settingsScoutAutoUpgrade');
       if (scoutAutoUp) scoutAutoUp.checked = s.scoutAutoUpgradeDatabases !== false;
       var scoutBackupUp = document.getElementById('settingsScoutBackupUpgrade');
@@ -691,42 +652,6 @@
       this.updateScoutBackupWarn();
       if (window.App && typeof window.App.saveSettings === 'function') {
         window.App.saveSettings();
-      }
-    },
-
-    populateScoutDevices: function (devices) {
-      var sel = document.getElementById('settingsScoutDevice');
-      if (!sel) return;
-      var cur = (window.App && window.App.settings && window.App.settings.scoutComputeDevice) || 'auto';
-      while (sel.options.length > 3) sel.remove(3);
-      if (devices && devices.length) {
-        for (var i = 0; i < devices.length; i++) {
-          var d = devices[i];
-          var val = d.id || d.device || ('cuda:' + i);
-          if (val === 'cpu') continue;
-          var opt = document.createElement('option');
-          opt.value = val;
-          opt.textContent = d.label || ((d.name || val) + (d.backend ? ' (' + d.backend + ')' : ''));
-          sel.appendChild(opt);
-        }
-      }
-      this._setScoutDeviceSelectValue(sel, cur);
-    },
-
-    openScoutCollectionsDir: function () {
-      var fs = window.FileSystem;
-      var dir = (window.ScoutHandler && typeof window.ScoutHandler.getRoot === 'function')
-        ? window.ScoutHandler.getRoot()
-        : (fs && typeof fs.getSceneScoutDir === 'function' ? fs.getSceneScoutDir() : '');
-      if (!dir) {
-        if (window.showToast) window.showToast('Collections folder unavailable.', 'error');
-        return;
-      }
-      if (fs && typeof fs.fileExists === 'function' && !fs.fileExists(dir) && typeof fs.createFolder === 'function') {
-        try { fs.createFolder(dir); } catch (e) {}
-      }
-      if (fs && typeof fs.openFolder === 'function') {
-        fs.openFolder(dir);
       }
     },
 

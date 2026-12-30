@@ -1280,37 +1280,20 @@ body.compact-mode .history-item {
   margin-top: 4px;
 }
 
-#page-settings .settings-row-scout-toggle .settings-label-stack,
-#page-settings .settings-row-scout-folder .settings-label-stack {
+#page-settings .settings-row-scout-toggle .settings-label-stack {
   flex: 1 1 0;
   min-width: 0;
   margin-right: 10px;
 }
 
-#page-settings .settings-row-scout-toggle .settings-label,
-#page-settings .settings-row-scout-folder .settings-label {
+#page-settings .settings-row-scout-toggle .settings-label {
   white-space: normal;
   line-height: 1.3;
   margin-right: 0;
 }
 
-#page-settings .settings-row-scout-toggle .settings-control,
-#page-settings .settings-row-scout-folder .settings-control {
+#page-settings .settings-row-scout-toggle .settings-control {
   flex: 0 0 auto;
   width: auto;
   justify-content: flex-end;
-}
-
-@media (max-width: 320px) {
-  #page-settings .settings-row-scout-folder {
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-  #page-settings .settings-row-scout-folder .settings-label-stack {
-    flex: 1 1 110px;
-    margin-right: 0;
-  }
-  #page-settings .settings-row-scout-folder .settings-control {
-    margin-left: auto;
-  }
 }

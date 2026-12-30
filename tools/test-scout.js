@@ -1652,10 +1652,7 @@ function testMainSaveSettingsScoutParity() {
   }
 
   const savedSnapshots = [];
-  let unloadCalls = 0;
-  let syncCalls = 0;
   let autoUpgradeCalls = 0;
-  let busyFlag = false;
 
   const ctx = makeBaseContext();
   ctx.document = {
@@ -1672,12 +1669,7 @@ function testMainSaveSettingsScoutParity() {
     getItem: (_k, d) => d,
     setItem() {}
   };
-  ctx.window.ScoutHandler = {
-    isBusy: () => busyFlag,
-    unloadModel: () => { unloadCalls++; }
-  };
   ctx.window.ScoutPanel = {
-    syncSettingsFromApp: () => { syncCalls++; },
     onAutoUpgradeEnabled: () => { autoUpgradeCalls++; }
   };
   ctx.window.addEventListener = (ev, fn) => {
@@ -1701,36 +1693,17 @@ function testMainSaveSettingsScoutParity() {
   app.settings.scoutAutoUpgradeDatabases = false;
   getOrCreate('settingsScoutAutoUpgrade').checked = true;
   getOrCreate('settingsScoutBackupUpgrade').checked = false;
-  getOrCreate('settingsScoutQuality').value = 'thorough';
-  getOrCreate('settingsScoutDevice').value = 'cuda:0';
 
   app.saveSettings();
   assert.strictEqual(app.settings.scoutAutoUpgradeDatabases, true);
   assert.strictEqual(app.settings.scoutBackupBeforeUpgrade, false);
-  assert.strictEqual(app.settings.scoutIndexingQuality, 'thorough');
-  assert.strictEqual(app.settings.scoutComputeDevice, 'cuda:0');
   assert.strictEqual(savedSnapshots.length, 1);
-  assert.strictEqual(savedSnapshots[0].scoutComputeDevice, 'cuda:0');
-  assert.strictEqual(savedSnapshots[0].scoutIndexingQuality, 'thorough');
   assert.strictEqual(savedSnapshots[0].scoutAutoUpgradeDatabases, true);
   assert.strictEqual(savedSnapshots[0].scoutBackupBeforeUpgrade, false);
   assert.strictEqual(autoUpgradeCalls, 1, 'Expected onAutoUpgradeEnabled on false -> true transition');
-  assert.strictEqual(unloadCalls, 1, 'Expected unloadModel on device change when not busy');
-  assert.strictEqual(syncCalls, 1, 'Expected syncSettingsFromApp once when device and quality changed');
 
-  getOrCreate('settingsScoutQuality').value = 'instant';
   app.saveSettings();
-  assert.strictEqual(app.settings.scoutIndexingQuality, 'instant');
   assert.strictEqual(autoUpgradeCalls, 1, 'Must NOT re-trigger onAutoUpgradeEnabled on true -> true');
-  assert.strictEqual(unloadCalls, 1, 'Must NOT unload when device did not change');
-  assert.strictEqual(syncCalls, 2, 'Expected syncSettingsFromApp when quality changed');
-
-  busyFlag = true;
-  getOrCreate('settingsScoutDevice').value = 'cpu';
-  app.saveSettings();
-  assert.strictEqual(app.settings.scoutComputeDevice, 'cpu');
-  assert.strictEqual(unloadCalls, 1, 'Must NOT call unloadModel when ScoutHandler.isBusy() is true');
-  assert.strictEqual(syncCalls, 3);
 
   getOrCreate('settingsScoutAutoUpgrade').checked = false;
   app.saveSettings();
@@ -2022,23 +1995,30 @@ async function testScoutBusyDuringSearchAndConcurrentIndexGuard() {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 
-function testSettingsOpenScoutCollectionsDirAndResetState() {
+function testSettingsUpgradeWarningAndScoutResetState() {
+  const settingsEls = {};
+  function getSettingsEl(id) {
+    if (!settingsEls[id]) settingsEls[id] = { checked: true, style: {} };
+    return settingsEls[id];
+  }
+  let saveCalls = 0;
   const settingsCtx = makeBaseContext({ process: { env: {}, platform: 'darwin', pid: 888 } });
-  const openedFolders = [];
-  const revealedPaths = [];
-  const createdFolders = [];
-  settingsCtx.window.ScoutHandler = { getRoot: () => '/Users/test/AMVerge/amverge-scene-scout' };
-  settingsCtx.window.FileSystem = {
-    fileExists: () => false,
-    createFolder: (d) => { createdFolders.push(d); },
-    openFolder: (d) => { openedFolders.push(d); return true; },
-    revealInExplorer: (p) => { revealedPaths.push(p); return true; }
+  settingsCtx.document = {
+    getElementById: (id) => getSettingsEl(id),
+    querySelectorAll: () => []
+  };
+  settingsCtx.window.App = {
+    settings: { sceneScoutEnabled: true, scoutAutoUpgradeDatabases: true, scoutBackupBeforeUpgrade: true },
+    saveSettings: () => { saveCalls++; }
   };
   loadScript(settingsCtx, 'AMVerge/js/components/settingsPanel.js');
-  settingsCtx.window.SettingsPanel.openScoutCollectionsDir();
-  assert.deepStrictEqual(createdFolders, ['/Users/test/AMVerge/amverge-scene-scout']);
-  assert.deepStrictEqual(openedFolders, ['/Users/test/AMVerge/amverge-scene-scout']);
-  assert.deepStrictEqual(revealedPaths, [], 'openScoutCollectionsDir must use openFolder, not revealInExplorer');
+  const sp = settingsCtx.window.SettingsPanel;
+  sp.syncScoutSettings({ sceneScoutEnabled: true, scoutAutoUpgradeDatabases: true, scoutBackupBeforeUpgrade: true });
+  assert.strictEqual(getSettingsEl('settingsScoutNoBackupWarn').style.display, 'none');
+  getSettingsEl('settingsScoutBackupUpgrade').checked = false;
+  sp.onScoutUpgradeSettingChange();
+  assert.strictEqual(getSettingsEl('settingsScoutNoBackupWarn').style.display, '');
+  assert.strictEqual(saveCalls, 1);
 
   const panelCtx = makeScoutPanelDomContext('darwin');
   const rootDir = '/tmp/scout-reset';
@@ -2049,14 +2029,22 @@ function testSettingsOpenScoutCollectionsDirAndResetState() {
     sceneIndex: 0,
     startMs: 1000,
     endMs: 3000,
-    score: 0.92
+    score: 0.92,
+    motion: {
+      start: { subject: 'right', camera: 'pan-left', speed: 'fast' },
+      end: { subject: 'still', camera: 'static', speed: 'slow' }
+    }
   };
+  let popoverUnloads = 0;
+  let popoverBusy = false;
+  panelCtx.window.App = { settings: { scoutComputeDevice: 'auto', scoutIndexingQuality: 'balanced' } };
+  panelCtx.window.StorageManager = { saveSettings() {} };
   panelCtx.window.ScoutHandler = {
     getRoot: () => rootDir,
     listDatabases(cb) { cb(null, [{ path: dbPath, name: 'Show', videoCount: 1, sceneCount: 1, schemaStatus: 'ready' }]); },
     search(_params, cb) { cb(null, { results: [sampleHit], flow: null }); },
-    clipMotion(_p, _o, cb) { cb(null, { start: { subject: 'right' }, end: { subject: 'left' } }); },
-    isBusy: () => false,
+    unloadModel(cb) { popoverUnloads++; if (cb) cb(null); },
+    isBusy: () => popoverBusy,
     getDaemonState: () => ({ running: false, loaded: false, standby: false, loading: false, device: 'auto', backend: null, deviceName: null, decodeBackends: [] })
   };
 
@@ -2064,6 +2052,16 @@ function testSettingsOpenScoutCollectionsDirAndResetState() {
   loadScript(panelCtx, 'AMVerge/js/components/scoutPanel.js');
   const store = panelCtx.window.ScoutStore;
   const panel = panelCtx.window.ScoutPanel;
+
+  panel.setIndexingQuality('thorough');
+  assert.strictEqual(panelCtx.window.App.settings.scoutIndexingQuality, 'thorough');
+  panel.setComputeDevice('cuda:0');
+  assert.strictEqual(panelCtx.window.App.settings.scoutComputeDevice, 'cuda:0');
+  assert.strictEqual(popoverUnloads, 1);
+  popoverBusy = true;
+  panel.setComputeDevice('cpu');
+  assert.strictEqual(popoverUnloads, 1, 'setComputeDevice must not unload while busy');
+  popoverBusy = false;
 
   store.setSelectedDatabases([dbPath]);
   store.setHeroDismissed(true);
@@ -2073,13 +2071,16 @@ function testSettingsOpenScoutCollectionsDirAndResetState() {
   panelCtx.document.getElementById('scoutSearchInput').value = 'rain';
   panel.pickReferenceImage();
   panel.runSearch();
+  const gridHtml = panelCtx.document.getElementById('scoutResultsGrid').innerHTML;
+  assert.ok(gridHtml.indexOf('Starts: moving right, fast') !== -1, 'Motion info must stay in hover tooltip title');
+  assert.strictEqual(gridHtml.indexOf('scout-hit-motion'), -1, 'Card motion badge must not render');
+
   panel.onHitClick({}, 0, 'scoutResultsGrid');
   assert.strictEqual(panelCtx.document.getElementById('scoutSelCount').textContent, '1 selected');
   assert.strictEqual(panelCtx.document.getElementById('scoutSelectionBar').style.display, 'flex');
 
   panel.setFlowClip({ path: '/tmp/flow.mp4', startMs: 0, endMs: 2000 });
   panel.setDbFilter('Sho');
-  panel.toggleMotionFilter();
 
   store.clear();
   panel.resetState();
@@ -2102,6 +2103,23 @@ function testSettingsOpenScoutCollectionsDirAndResetState() {
   panelCtx._toasts.length = 0;
   panel.runFlowSearch();
   assert.ok(panelCtx._toasts.some((t) => t.msg === 'Pick a reference clip first.'), '_flowFrom must be cleared by resetState');
+
+  const scoutHtml = fs.readFileSync(path.join(ROOT, 'AMVerge/tabs/scout.html'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'AMVerge/index.html'), 'utf8');
+  const scoutCss = fs.readFileSync(path.join(ROOT, 'AMVerge/css/scout.css'), 'utf8');
+  const settingsHtml = fs.readFileSync(path.join(ROOT, 'AMVerge/tabs/settings.html'), 'utf8');
+  for (const gone of ['scoutMemPill', 'scoutPopStandbyBtn', 'scoutDedupWrap', 'scoutMotionFilterBtn', 'scoutMotionFilterBar', 'scoutFlowMotionBar', 'scoutDbCtxMotion', 'scoutDbCtxThumbs', 'scoutDbCtxToggleAll', '<defs>', 'icon-scout-pencil']) {
+    assert.strictEqual(scoutHtml.indexOf(gone), -1, 'Removed control/markup must not remain in scout.html: ' + gone);
+  }
+  for (const sym of ['icon-scout-plus', 'icon-scout-eye', 'icon-scout-eye-slash', 'icon-scout-dots']) {
+    assert.ok(indexHtml.indexOf('id="' + sym + '"') !== -1, 'Expected central sprite symbol in index.html: ' + sym);
+  }
+  for (const goneSetting of ['settingsScoutQuality', 'settingsScoutDevice', 'settingsScoutOpenFolderBtn']) {
+    assert.strictEqual(settingsHtml.indexOf(goneSetting), -1, 'Duplicated Scout setting must not remain in settings.html: ' + goneSetting);
+  }
+  assert.ok(scoutCss.indexOf('@supports not (inset: 0)') !== -1, 'Expected AE 2020 flex-gap fallback in scout.css');
+  assert.strictEqual(scoutCss.indexOf('scoutMemPulse'), -1);
+  assert.strictEqual(scoutCss.indexOf('linear-gradient(145deg'), -1);
 }
 
 const tests = [
@@ -2117,7 +2135,7 @@ const tests = [
   testMainSaveSettingsScoutParity,
   testScoutPanelDeleteRecreateAndHybridZero,
   testScoutBusyDuringSearchAndConcurrentIndexGuard,
-  testSettingsOpenScoutCollectionsDirAndResetState
+  testSettingsUpgradeWarningAndScoutResetState
 ];
 
 let totalPassed = 0;
