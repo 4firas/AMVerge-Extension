@@ -2122,6 +2122,337 @@ function testSettingsUpgradeWarningAndScoutResetState() {
   assert.strictEqual(scoutCss.indexOf('linear-gradient(145deg'), -1);
 }
 
+async function testDownloadingModelProgressAndDaemonState() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amverge-scout-dl-'));
+  try {
+  const scoutRoot = path.join(tmpDir, 'scout-root');
+  const spawned = [];
+  let onDaemonMsg = null;
+
+  const ctx = makeScoutPanelDomContext('darwin');
+  ctx.window.App = {
+    settings: { scoutComputeDevice: 'cuda:0', scoutIndexingQuality: 'balanced' },
+    _resolveCliCandidates: () => [{ command: 'amverge', prefix: [] }]
+  };
+  ctx.window.FileSystem.getSceneScoutDir = () => scoutRoot;
+  ctx.window.FileSystem.getAppProcessEnv = () => ({ AMVERGE_SCENE_SCOUT_DIR: scoutRoot });
+  ctx.window.FileSystem.childProcess = {
+    spawn(cmd, args, opts) {
+      const proc = makeMockProc(4000 + spawned.length);
+      const rec = { cmd, args, opts, proc };
+      spawned.push(rec);
+      if (args.indexOf('daemon') !== -1) {
+        proc.stdin.onWrite = (raw) => {
+          const msg = JSON.parse(raw.trim());
+          if (msg.action === 'shutdown') return;
+          if (msg.action === 'status') {
+            setImmediate(() => {
+              proc.stdout.emit('data', JSON.stringify({
+                id: msg.id,
+                status: 'ok',
+                loaded: true,
+                standby: false,
+                device: 'cuda:0',
+                backend: 'cuda',
+                device_name: 'RTX 4090',
+                decode_backends: ['nvdec']
+              }) + '\n');
+            });
+            return;
+          }
+          if (typeof onDaemonMsg === 'function') onDaemonMsg(rec, msg);
+        };
+      }
+      return proc;
+    }
+  };
+
+  loadScript(ctx, 'AMVerge/js/utils/scoutStore.js');
+  loadScript(ctx, 'AMVerge/js/utils/scoutHandler.js');
+
+  const handler = ctx.window.ScoutHandler;
+  const stateEvents = [];
+  const unsub = handler.onDaemonStateChange((st) => stateEvents.push(st));
+
+  const searchStages = [];
+  let searchProc = null;
+  let searchMsgId = null;
+  onDaemonMsg = (rec, msg) => {
+    if (msg.action === 'search') {
+      searchProc = rec.proc;
+      searchMsgId = msg.id;
+    }
+  };
+
+  const searchDone = new Promise((resolve, reject) => {
+    handler.search({
+      query: 'rain',
+      databases: ['/db/a.scoutdb'],
+      device: 'cuda:0',
+      onProgress: (p) => searchStages.push(p)
+    }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+  assert.ok(searchProc && searchMsgId != null);
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'progress', stage: 'loading_model', done: 0, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false);
+  assert.strictEqual(handler.getDaemonState().loading, true);
+
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'progress', stage: 'downloading_model', done: 0, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false, 'downloading_model 0% must NOT flip loaded to true');
+  assert.strictEqual(handler.getDaemonState().loading, true, 'downloading_model 0% must keep loading true');
+
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'progress', stage: 'downloading_model', done: 45, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false, 'downloading_model 45% must NOT flip loaded to true');
+  assert.strictEqual(handler.getDaemonState().loading, true, 'downloading_model 45% must keep loading true');
+
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'progress', stage: 'downloading_model', done: 100, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false, 'downloading_model 100% must NOT flip loaded to true');
+  assert.strictEqual(handler.getDaemonState().loading, true, 'downloading_model 100% must keep loading true');
+
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'progress', stage: 'loading_model', done: 70, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false);
+  assert.strictEqual(handler.getDaemonState().loading, true);
+  assert.strictEqual(stateEvents.some((e) => e.loaded === true), false, 'loaded must NEVER emit true during model download/load');
+
+  searchProc.stdout.emit('data', JSON.stringify({ id: searchMsgId, status: 'ok', results: [], flow: null }) + '\n');
+  await searchDone;
+  assert.strictEqual(handler.getDaemonState().loaded, true);
+  assert.strictEqual(handler.getDaemonState().loading, false);
+  assert.strictEqual(searchStages.filter((p) => p.stage === 'downloading_model').length, 3);
+
+  handler.unloadModel({ force: true });
+  stateEvents.length = 0;
+
+  let addProc = null;
+  let addMsgId = null;
+  onDaemonMsg = (rec, msg) => {
+    if (msg.action === 'add') {
+      addProc = rec.proc;
+      addMsgId = msg.id;
+    }
+  };
+  const addDone = new Promise((resolve, reject) => {
+    handler.addVideo({
+      videoPath: '/v/ep1.mp4',
+      database: '/db/a.scoutdb',
+      device: 'cuda:0'
+    }, (err, res) => (err ? reject(err) : resolve(res)));
+  });
+
+  assert.ok(addProc && addMsgId != null);
+  addProc.stdout.emit('data', JSON.stringify({ id: addMsgId, status: 'progress', stage: 'downloading_model', done: 20, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false, 'First-event downloading_model must keep loaded false');
+  assert.strictEqual(handler.getDaemonState().loading, true, 'First-event downloading_model must set loading true');
+
+  addProc.stdout.emit('data', JSON.stringify({ id: addMsgId, status: 'progress', stage: 'downloading_model', done: 80, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false);
+  assert.strictEqual(handler.getDaemonState().loading, true);
+
+  addProc.stdout.emit('data', JSON.stringify({ id: addMsgId, status: 'progress', stage: 'embedding', done: 1, total: 10 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, true, 'embedding stage after loading must mark model loaded');
+  assert.strictEqual(handler.getDaemonState().loading, false);
+
+  addProc.stdout.emit('data', JSON.stringify({ id: addMsgId, status: 'ok', done: true, scenes: 10 }) + '\n');
+  await addDone;
+
+  handler.unloadModel({ force: true });
+
+  let errProc = null;
+  let errMsgId = null;
+  onDaemonMsg = (rec, msg) => {
+    if (msg.action === 'search') {
+      errProc = rec.proc;
+      errMsgId = msg.id;
+    }
+  };
+  const errPromise = new Promise((resolve) => {
+    handler.search({ query: 'fail', databases: ['/db/a.scoutdb'], device: 'cuda:0' }, (err) => resolve(err));
+  });
+  errProc.stdout.emit('data', JSON.stringify({ id: errMsgId, status: 'progress', stage: 'downloading_model', done: 30, total: 100 }) + '\n');
+  assert.strictEqual(handler.getDaemonState().loaded, false);
+  assert.strictEqual(handler.getDaemonState().loading, true);
+  errProc.stdout.emit('data', JSON.stringify({ id: errMsgId, status: 'error', error: 'download failed' }) + '\n');
+  const dlErr = await errPromise;
+  assert.ok(dlErr);
+  assert.strictEqual(handler.getDaemonState().loaded, false, 'Error during downloading_model must keep loaded false');
+  assert.strictEqual(handler.getDaemonState().loading, false, 'Error during downloading_model must clear loading');
+
+  unsub();
+  handler.unloadModel({ force: true });
+
+  const panelCtx = makeScoutPanelDomContext('darwin');
+  const dbPath = '/tmp/scout-dl/Show.scoutdb';
+  let capturedSearchProgress = null;
+  let capturedAddProgress = null;
+  let finishAddCb = null;
+
+  panelCtx.window.App = { settings: { scoutComputeDevice: 'auto', scoutIndexingQuality: 'balanced' } };
+  panelCtx.window.StorageManager = { saveSettings() {} };
+  panelCtx.window.ScoutHandler = {
+    getRoot: () => '/tmp/scout-dl',
+    listDatabases(cb) { cb(null, [{ path: dbPath, name: 'Show', videoCount: 1, sceneCount: 1, schemaStatus: 'ready' }]); },
+    search(params, _cb) { capturedSearchProgress = params.onProgress; },
+    addVideo(params, cb) {
+      capturedAddProgress = params.onProgress;
+      finishAddCb = cb;
+    },
+    isBusy: () => false,
+    getDaemonState: () => ({ running: false, loaded: false, standby: false, loading: false, device: 'auto', backend: null, deviceName: null, decodeBackends: [] })
+  };
+
+  loadScript(panelCtx, 'AMVerge/js/utils/scoutStore.js');
+  loadScript(panelCtx, 'AMVerge/js/components/scoutPanel.js');
+
+  const store = panelCtx.window.ScoutStore;
+  const panel = panelCtx.window.ScoutPanel;
+  store.setSelectedDatabases([dbPath]);
+  store.setHeroDismissed(true);
+  panel.refreshDatabases();
+
+  panelCtx.document.getElementById('scoutSearchInput').value = 'sunset';
+  panel.runSearch();
+  assert.strictEqual(typeof capturedSearchProgress, 'function');
+
+  const searchGrid = panelCtx.document.getElementById('scoutResultsGrid');
+  capturedSearchProgress({ stage: 'downloading_model', done: 0, total: 100 });
+  assert.ok(searchGrid.innerHTML.indexOf('Downloading AI model (~4.5 GB)...') !== -1);
+  assert.strictEqual(searchGrid.innerHTML.indexOf('downloading_model'), -1);
+  assert.strictEqual(searchGrid.innerHTML.indexOf('animation:none'), -1);
+
+  capturedSearchProgress({ stage: 'downloading_model', done: 42, total: 100 });
+  assert.ok(searchGrid.innerHTML.indexOf('Downloading AI model (42%)...') !== -1);
+  assert.ok(searchGrid.innerHTML.indexOf('width:42%') !== -1);
+  assert.ok(searchGrid.innerHTML.indexOf('animation:none') !== -1);
+  assert.strictEqual(searchGrid.innerHTML.indexOf('downloading_model'), -1);
+
+  capturedSearchProgress({ stage: 'downloading_model', done: 150, total: 100 });
+  assert.ok(searchGrid.innerHTML.indexOf('Downloading AI model (100%)...') !== -1);
+  assert.ok(searchGrid.innerHTML.indexOf('width:100%') !== -1);
+
+  for (const bad of [
+    { stage: 'downloading_model', done: -5, total: 100 },
+    { stage: 'downloading_model', done: NaN, total: 100 },
+    { stage: 'downloading_model', done: 50, total: 0 },
+    { stage: 'downloading_model' }
+  ]) {
+    capturedSearchProgress(bad);
+    assert.ok(searchGrid.innerHTML.indexOf('Downloading AI model (~4.5 GB)...') !== -1);
+    assert.strictEqual(searchGrid.innerHTML.indexOf('NaN'), -1);
+    assert.strictEqual(searchGrid.innerHTML.indexOf('downloading_model'), -1);
+    assert.strictEqual(searchGrid.innerHTML.indexOf('animation:none'), -1);
+  }
+
+  capturedSearchProgress({ stage: 'loading_model', done: 60, total: 100 });
+  assert.ok(searchGrid.innerHTML.indexOf('Loading AI model...') !== -1);
+  assert.ok(searchGrid.innerHTML.indexOf('Warming up SigLIP 2 (once per session)') !== -1);
+  assert.strictEqual(searchGrid.innerHTML.indexOf('animation:none'), -1);
+
+  const liveTitle = { textContent: '' };
+  const liveSub = { textContent: '' };
+  const liveFill = { style: {} };
+  const liveCard = {
+    querySelector(sel) {
+      if (sel === '.scout-loading-title') return liveTitle;
+      if (sel === '.scout-loading-sub') return liveSub;
+      if (sel === '.scout-loading-bar-fill') return liveFill;
+      return null;
+    }
+  };
+  const origQuerySelector = searchGrid.querySelector;
+  searchGrid.querySelector = (sel) => (sel === '.scout-loading-card' ? liveCard : null);
+  capturedSearchProgress({ stage: 'downloading_model', done: 67, total: 100 });
+  assert.strictEqual(liveTitle.textContent, 'Downloading AI model (67%)...');
+  assert.strictEqual(liveFill.style.left, '0');
+  assert.strictEqual(liveFill.style.width, '67%');
+  assert.strictEqual(liveFill.style.animation, 'none');
+  capturedSearchProgress({ stage: 'loading_model', done: 10, total: 100 });
+  assert.strictEqual(liveTitle.textContent, 'Loading AI model...');
+  assert.strictEqual(liveFill.style.left, '');
+  assert.strictEqual(liveFill.style.width, '');
+  assert.strictEqual(liveFill.style.animation, '');
+  searchGrid.querySelector = origQuerySelector;
+
+  capturedSearchProgress = null;
+  panel.setFlowClip({ path: '/tmp/ref.mp4', startMs: 0, endMs: 2000 });
+  assert.strictEqual(typeof capturedSearchProgress, 'function');
+
+  const flowGrid = panelCtx.document.getElementById('scoutFlowResultsGrid');
+  capturedSearchProgress({ stage: 'downloading_model', done: 0, total: 100 });
+  assert.ok(flowGrid.innerHTML.indexOf('Downloading AI model (~4.5 GB)...') !== -1);
+  assert.strictEqual(flowGrid.innerHTML.indexOf('downloading_model'), -1);
+
+  capturedSearchProgress({ stage: 'downloading_model', done: 63, total: 100 });
+  assert.ok(flowGrid.innerHTML.indexOf('Downloading AI model (63%)...') !== -1);
+  assert.ok(flowGrid.innerHTML.indexOf('width:63%') !== -1);
+  assert.strictEqual(flowGrid.innerHTML.indexOf('downloading_model'), -1);
+
+  capturedSearchProgress({ stage: 'downloading_model', done: NaN, total: NaN });
+  assert.ok(flowGrid.innerHTML.indexOf('Downloading AI model (~4.5 GB)...') !== -1);
+  assert.strictEqual(flowGrid.innerHTML.indexOf('NaN'), -1);
+
+  capturedSearchProgress({ stage: 'loading_model', done: 50, total: 100 });
+  assert.ok(flowGrid.innerHTML.indexOf('Loading AI model...') !== -1);
+  assert.strictEqual(flowGrid.innerHTML.indexOf('animation:none'), -1);
+
+  panelCtx.document.getElementById('scoutAddDbSelect').value = dbPath;
+  panelCtx.document.getElementById('scoutAddDetectorSelect').value = 'keyframe_detection';
+  panel.openAddEpisodesModal(dbPath, ['/v/ep1.mp4']);
+  panelCtx.document.getElementById('scoutAddDbSelect').value = dbPath;
+  panel.confirmAddEpisodes();
+  assert.strictEqual(typeof capturedAddProgress, 'function');
+
+  const progLabel = panelCtx.document.getElementById('scoutProgressLabel');
+  const progPct = panelCtx.document.getElementById('scoutProgressPct');
+  const progFill = panelCtx.document.getElementById('scoutProgressFill');
+
+  capturedAddProgress({ stage: 'downloading_model', done: 0, total: 100 });
+  assert.strictEqual(progLabel.textContent, 'Downloading AI model (~4.5 GB)...');
+  assert.strictEqual(progLabel.textContent.indexOf('downloading_model'), -1);
+  assert.strictEqual(progPct.textContent, '0%');
+  assert.strictEqual(progFill.style.width, '0%');
+
+  capturedAddProgress({ stage: 'downloading_model', done: 58, total: 100 });
+  assert.strictEqual(progLabel.textContent, 'Downloading AI model (58%)...');
+  assert.strictEqual(progLabel.textContent.indexOf('downloading_model'), -1);
+  assert.strictEqual(progPct.textContent, '58%');
+  assert.strictEqual(progFill.style.width, '58%');
+
+  capturedAddProgress({ stage: 'downloading_model', done: 200, total: 100 });
+  assert.strictEqual(progLabel.textContent, 'Downloading AI model (100%)...');
+  assert.strictEqual(progPct.textContent, '100%');
+  assert.strictEqual(progFill.style.width, '100%');
+
+  for (const bad of [
+    { stage: 'downloading_model', done: -10, total: 100 },
+    { stage: 'downloading_model', done: NaN, total: 100 },
+    { stage: 'downloading_model', done: 50, total: 0 },
+    { stage: 'downloading_model' }
+  ]) {
+    capturedAddProgress(bad);
+    assert.strictEqual(progLabel.textContent, 'Downloading AI model (~4.5 GB)...');
+    assert.strictEqual(progLabel.textContent.indexOf('downloading_model'), -1);
+    assert.strictEqual(progPct.textContent, '0%');
+    assert.strictEqual(progFill.style.width, '0%');
+  }
+
+  capturedAddProgress({ stage: 'loading_model', done: 40, total: 100 });
+  assert.strictEqual(progLabel.textContent, 'Loading AI model...');
+  assert.strictEqual(progLabel.textContent.indexOf('loading_model'), -1);
+  assert.strictEqual(progPct.textContent, '40%');
+  assert.strictEqual(progFill.style.width, '40%');
+
+  capturedAddProgress({ stage: 'embedding', done: 3, total: 10 });
+  assert.strictEqual(progLabel.textContent, '[1/1] ep1.mp4 - embedding');
+  assert.strictEqual(progPct.textContent, '30%');
+  assert.strictEqual(progFill.style.width, '30%');
+
+  finishAddCb(null, { done: true });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 const tests = [
   testNodeSyntaxCheckAllJs,
   testStrictEs5AndNoComments,
@@ -2135,7 +2466,8 @@ const tests = [
   testMainSaveSettingsScoutParity,
   testScoutPanelDeleteRecreateAndHybridZero,
   testScoutBusyDuringSearchAndConcurrentIndexGuard,
-  testSettingsUpgradeWarningAndScoutResetState
+  testSettingsUpgradeWarningAndScoutResetState,
+  testDownloadingModelProgressAndDaemonState
 ];
 
 let totalPassed = 0;

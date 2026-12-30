@@ -885,8 +885,8 @@
         if (msg.status === 'progress') {
           if (typeof req.resetTimer === 'function') req.resetTimer();
           if (_daemon === state) {
-            if (msg.stage === 'loading_model') {
-              _emitDaemonState({ running: true, loading: true, device: state.device });
+            if (msg.stage === 'loading_model' || msg.stage === 'downloading_model') {
+              _emitDaemonState({ running: true, loaded: false, standby: false, loading: true, device: state.device });
             } else if (req.isModelAction && _daemonState.loading) {
               _emitDaemonState({
                 running: true,

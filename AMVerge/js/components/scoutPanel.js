@@ -467,6 +467,63 @@
     el.style.setProperty('--ss-logo-deep', _mixRgb(rgb, [0, 0, 0], 0.60));
   }
 
+  function _toFiniteNumber(val) {
+    if (typeof val === 'number') return isFinite(val) ? val : null;
+    if (typeof val === 'string' && val.trim() !== '') {
+      var n = Number(val);
+      return isFinite(n) ? n : null;
+    }
+    return null;
+  }
+
+  function _calcProgressPct(done, total) {
+    var d = _toFiniteNumber(done);
+    var t = _toFiniteNumber(total);
+    if (d === null || t === null || t <= 0) return null;
+    if (d < 0) d = 0;
+    return Math.max(0, Math.min(100, Math.round((d / t) * 100)));
+  }
+
+  function _formatDownloadingModelTitle(pct) {
+    return (pct !== null && pct > 0)
+      ? ('Downloading AI model (' + pct + '%)...')
+      : 'Downloading AI model (~4.5 GB)...';
+  }
+
+  function _formatIndexProgressLabel(labelPrefix, p, pct) {
+    var stage = p && p.stage ? p.stage : 'indexing';
+    if (stage === 'downloading_model') {
+      return _formatDownloadingModelTitle(pct);
+    }
+    if (stage === 'loading_model') {
+      return 'Loading AI model...';
+    }
+    return labelPrefix + stage;
+  }
+
+  function _handleSearchProgress(gridId, p) {
+    if (!p) return;
+    if (p.stage === 'downloading_model') {
+      var pct = _calcProgressPct(p.done, p.total);
+      if (pct !== null && pct > 0) {
+        _showLoadingState(
+          gridId,
+          _formatDownloadingModelTitle(pct),
+          'Fetching SigLIP 2 (~4.5 GB, first time only)',
+          pct
+        );
+      } else {
+        _showLoadingState(
+          gridId,
+          _formatDownloadingModelTitle(null),
+          'Fetching SigLIP 2 (first time only)'
+        );
+      }
+    } else if (p.stage === 'loading_model') {
+      _showLoadingState(gridId, 'Loading AI model...', 'Warming up SigLIP 2 (once per session)');
+    }
+  }
+
   function _showProgress(label, done, total) {
     var wrap = _$('scoutProgressWrap');
     var lbl = _$('scoutProgressLabel');
@@ -474,7 +531,8 @@
     var fill = _$('scoutProgressFill');
     if (!wrap) return;
     wrap.style.display = '';
-    var pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    var pctVal = _calcProgressPct(done, total);
+    var pct = pctVal !== null ? pctVal : 0;
     if (lbl) lbl.textContent = label;
     if (pctEl) pctEl.textContent = pct + '%';
     if (fill) fill.style.width = pct + '%';
@@ -485,15 +543,42 @@
     if (wrap) wrap.style.display = 'none';
   }
 
-  function _showLoadingState(gridId, title, subtitle) {
+  function _showLoadingState(gridId, title, subtitle, pct) {
     var grid = _$(gridId);
     if (!grid) return;
+    var hasPct = typeof pct === 'number' && isFinite(pct) && pct > 0;
+    var clampedPct = hasPct ? Math.max(0, Math.min(100, Math.round(pct))) : null;
+    var titleText = title || 'Searching...';
+    var subText = subtitle || 'Scanning indexed scenes...';
+    var card = typeof grid.querySelector === 'function' ? grid.querySelector('.scout-loading-card') : null;
+    if (card && typeof card.querySelector === 'function') {
+      var titleEl = card.querySelector('.scout-loading-title');
+      var subEl = card.querySelector('.scout-loading-sub');
+      var fillEl = card.querySelector('.scout-loading-bar-fill');
+      if (titleEl && subEl && fillEl) {
+        titleEl.textContent = titleText;
+        subEl.textContent = subText;
+        if (clampedPct !== null) {
+          fillEl.style.left = '0';
+          fillEl.style.width = clampedPct + '%';
+          fillEl.style.animation = 'none';
+        } else {
+          fillEl.style.left = '';
+          fillEl.style.width = '';
+          fillEl.style.animation = '';
+        }
+        return;
+      }
+    }
+    var fillStyle = clampedPct !== null
+      ? ' style="left:0;width:' + clampedPct + '%;animation:none"'
+      : '';
     grid.innerHTML =
       '<div class="scout-loading-card">' +
       '  <div class="scout-spinner"></div>' +
-      '  <div class="scout-loading-title">' + _esc(title || 'Searching...') + '</div>' +
-      '  <div class="scout-loading-sub">' + _esc(subtitle || 'Scanning indexed scenes...') + '</div>' +
-      '  <div class="scout-loading-bar"><div class="scout-loading-bar-fill"></div></div>' +
+      '  <div class="scout-loading-title">' + _esc(titleText) + '</div>' +
+      '  <div class="scout-loading-sub">' + _esc(subText) + '</div>' +
+      '  <div class="scout-loading-bar"><div class="scout-loading-bar-fill"' + fillStyle + '></div></div>' +
       '</div>';
   }
 
@@ -2364,9 +2449,7 @@
           device: _getDevice(),
           onProgress: function (p) {
             if (seq !== _searchSeq) return;
-            if (p && p.stage === 'loading_model') {
-              _showLoadingState('scoutResultsGrid', 'Loading AI model...', 'Warming up SigLIP 2 (once per session)');
-            }
+            _handleSearchProgress('scoutResultsGrid', p);
           }
         }, function (err, res) {
           if (seq !== _searchSeq) return;
@@ -2456,9 +2539,7 @@
           device: _getDevice(),
           onProgress: function (p) {
             if (seq !== _flowSearchSeq) return;
-            if (p && p.stage === 'loading_model') {
-              _showLoadingState('scoutFlowResultsGrid', 'Loading AI model...', 'Warming up SigLIP 2 (once per session)');
-            }
+            _handleSearchProgress('scoutFlowResultsGrid', p);
           }
         }, function (err, res) {
           if (seq !== _flowSearchSeq) return;
@@ -3002,7 +3083,12 @@
           quality: _getQuality(),
           device: _getDevice(),
           onProgress: function (p) {
-            _showProgress(labelPrefix + (p && p.stage ? p.stage : 'indexing'), (p && p.done) || 0, (p && p.total) || 100);
+            var pct = _calcProgressPct(p && p.done, p && p.total);
+            _showProgress(
+              _formatIndexProgressLabel(labelPrefix, p, pct),
+              p ? p.done : 0,
+              p ? p.total : 0
+            );
           }
         }, function (err) {
           if (err) {
